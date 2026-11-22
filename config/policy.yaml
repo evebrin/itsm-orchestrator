@@ -2,8 +2,9 @@
 # config/policy.yaml, read from vendor/ChangeManagementAgent (itsm/platform/policy.py).
 
 incident:
-  # Classify (design §3 row 2): use the model's category only at or above this confidence, else keep the
-  # caller's. A design choice, not from the incident repository; to tune with before/after numbers.
+  # Classify (design §3 row 2). The caller's category is kept; the model's label is a suggestion in the work
+  # note (decided 2026-11-20: the course-trained model is confidently wrong on 36 of the 73 stream incidents).
+  # The model fills a category only when the caller left it blank, at or above this confidence.
   min_confidence: 0.6
 
 problem:

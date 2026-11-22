@@ -33,10 +33,40 @@ class Hibernating(SNError):
     pass
 
 
+class DryRun:
+    """What a dry run would have written, shared by every identity's client.
+
+    One identity can read back what another planned (the simulator's stream incident, read by the incident
+    identity), and ids are unique across clients. Only table API creates and updates are kept as rows.
+    """
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str], dict] = {}
+        self.count = 0
+
+    def record(self, method: str, path: str, body: dict | None) -> dict:
+        self.count += 1
+        parts = path.split("/")  # /api/now/table/<table>[/<sys_id>]
+        if parts[1:4] == ["api", "now", "table"] and method == "POST" and len(parts) == 5:
+            sys_id = f"dryrun-{self.count:04d}"
+            self.rows[(parts[4], sys_id)] = {**(body or {}), "sys_id": sys_id, "number": f"DRYRUN{self.count:04d}"}
+            return {"sys_id": sys_id, "number": f"DRYRUN{self.count:04d}"}
+        if parts[1:4] == ["api", "now", "table"] and method == "PATCH" and len(parts) == 6:
+            row = self.rows.get((parts[4], parts[5]))
+            if row is not None:
+                row.update(body or {})
+                return dict(row)
+            return {"sys_id": parts[5]}
+        return {"sys_id": f"dryrun-{self.count:04d}", "number": "DRYRUN"}
+
+    def of(self, table: str) -> list[dict]:
+        return [dict(r) for (t, _), r in self.rows.items() if t == table]
+
+
 class SNClient:
     def __init__(self, instance: str, user: str, password: str, *, identity: str, audit: Audit,
                  secrets: list[str] | None = None, session: requests.Session | None = None,
-                 timeout: float = 60, sleep=time.sleep, dry_run: bool = False) -> None:
+                 timeout: float = 60, sleep=time.sleep, dry_run: bool | DryRun = False) -> None:
         if not PDI_URL.fullmatch(instance):
             raise SNError("refusing a host that is not a Personal Developer Instance")
         self.instance, self.identity, self.audit = instance, identity, audit
@@ -45,7 +75,8 @@ class SNClient:
         self.session.auth = (user, password)
         self.session.headers.update({"Accept": "application/json", "Content-Type": "application/json"})
         self.timeout, self._sleep = timeout, sleep
-        self.dry_run, self.planned = dry_run, []
+        self.dry_run = dry_run if isinstance(dry_run, DryRun) else (DryRun() if dry_run else None)
+        self.planned: list[dict] = []
 
     # ---- low level ---------------------------------------------------------------------------
     def request(self, method: str, path: str, *, purpose: str, params: dict | None = None,
@@ -56,7 +87,7 @@ class SNClient:
             self.planned.append({"identity": self.identity, "method": method, "path": path, "purpose": purpose,
                                  "params": params, "json": json})
             self._log(method, path, purpose, "planned")
-            return (201 if method == "POST" else 200), {"sys_id": f"dryrun-{len(self.planned):04d}", "number": "DRYRUN"}
+            return (201 if method == "POST" else 200), self.dry_run.record(method, path, json)
         url = f"{self.instance}{path}"
         last = ""
         for attempt in range(MAX_ATTEMPTS):
@@ -110,6 +141,9 @@ class SNClient:
         return result or []
 
     def get(self, table: str, sys_id: str, fields: list[str] | None = None, *, purpose: str) -> dict:
+        if self.dry_run and (table, sys_id) in self.dry_run.rows:  # planned in this dry run: never on the instance
+            row = self.dry_run.rows[(table, sys_id)]
+            return {k: row.get(k, "") for k in fields} if fields else dict(row)
         rows = self.list(table, f"sys_id={sys_id}", fields, purpose=purpose, limit=1)
         return rows[0] if rows else {}
 

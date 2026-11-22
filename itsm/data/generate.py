@@ -167,6 +167,12 @@ def _times(rng: random.Random, key: str, start: datetime, end: datetime) -> list
             for day in _last_business_days(start, end) for _ in range(6)]
 
 
+def restore_minutes(seed: int, key: str) -> int:
+    """How long an incident takes to restore without a known error (stage 4): 45 to 300 minutes, fixed per
+    incident. Its own random stream, so adding it changed no seeded record."""
+    return random.Random(f"itsm-e2e:restore:{seed}:{key}").randint(45, 300)
+
+
 def plan(seed: int = 42, anchor: datetime | None = None) -> dict:
     """Everything `itsm seed` would load, without writing. Same seed and anchor, same plan."""
     world = larkspur(seed, anchor or DEFAULT_ANCHOR)

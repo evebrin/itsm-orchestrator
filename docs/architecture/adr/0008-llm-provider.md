@@ -21,3 +21,11 @@ One vendor dependency; every decision is still made by code, so an outage only r
 ## Check
 
 `python vendor/pm-agent/llm.py --test` and a cm_agents structured call both succeed with the shared settings.
+
+## Amendment (2026-11-20)
+
+The user chose their existing Anthropic setup for live runs. The orchestrator .env holds `LLM_PROVIDER=anthropic`,
+`LLM_MODEL` and `LLM_API_KEY`, which win over `XAI_*` for pm-agent's stages (`itsm/run.py` `_llm_env`); checked with
+`vendor/pm-agent/llm.py --test` → `RESULT: OK`. Open: the change repository's `cm_agents/llm.py` is hard-wired to
+`ChatXAI`, so its `judge_plans` step (stage 10) still needs `XAI_API_KEY`, or an orchestrator-side substitution,
+when it first runs live in phase 4.

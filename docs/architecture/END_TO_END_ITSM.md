@@ -222,8 +222,8 @@ flowchart TD
 | # | Stage | Practice | Agent (where) | Deterministic decision | LLM role | ServiceNow writes | Exit condition |
 |---|---|---|---|---|---|---|---|
 | 1 | Intake | Incident | `incident_intake` node (orchestrator) | New = `sys_created_on > watermark` and run tag | none | none | incidents read |
-| 2 | Classify, prioritize | Incident | incident repo `analytics.predict.classify`, `workflow.sla.priority` | Priority = matrix(impact, urgency); category = model if confidence ≥ policy `incident.min_confidence`, else keep caller's | none (scikit-learn) | none | category + priority known |
-| 3 | Assign | Incident | `incident_policy` agent + incident repo `assign_incident` via `Registry.dispatch` | Group = `routing.route(category)`; approve iff group exists and route is not None | none | `assignment_group`, work note `[agent] …` | assigned |
+| 2 | Classify, prioritize | Incident | incident repo `analytics.predict.classify`, `workflow.sla.priority` | Priority = matrix(impact, urgency); category = the caller's; the model's label is a suggestion in the assignment note, and fills the category only when the caller left it blank and confidence ≥ policy `incident.min_confidence` (decided 2026-11-20: the course-trained model is confidently wrong on 36 of 73 stream incidents) | none (scikit-learn) | none | category + priority known |
+| 3 | Assign | Incident | `incident_policy` agent + incident repo `assign_incident` via `Registry.dispatch` | Group = `routing.route(category, routes)` with `routes = routing.routing_table(seeded history)` (decided 2026-11-20: the built-in table names groups not on the shared PDI); approve iff group exists, route is not None and the incident is in the run | none | `assignment_group`, work note `[agent] …` | assigned |
 | 4 | Restore | Incident | `incident_policy` + `resolve_incident` | If a published `[SYN-E2E]` known error has the same CI and subcategory: close code "Resolved by problem"-equivalent workaround code (P12), else the seeded restore time from ground truth elapses on the clock | none | `state` Resolved, `close_code`, `close_notes` | resolved (never waits for problem or change) |
 | 5 | Detect | Problem | pm-agent `detection_agent` (node) | 5+ in 14 days, TF-IDF ≥ 0.10, confidence ≥ Medium; cluster signature (CI, main subcategory) not already an open problem | none | `problem` created, `incident.parent` | problem opened or incidents linked |
 | 6 | RCA | Problem | pm-agent `rca_agent` (both engines) | — | proposes cause, 5 Whys / KT text | analysis work note | analysis written |
@@ -560,7 +560,7 @@ ServiceNow, then to the state; a restart rebuilds "where is this case" from Serv
 ### 7.3 Triggering (conflict 9)
 
 A tick every simulated hour on the orchestrator clock (`itsm run --until <date>`). Intake uses a
-watermark on `sys_created_on` stored in the tick thread; detection reruns over the trailing 14 days each
+watermark on `opened_at` stored in the tick thread (not `sys_created_on`, which the instance stamps with wall-clock time a simulated clock cannot move); a dry run skips idle hours; detection reruns over the trailing 14 days each
 tick (pm-agent's window). Duplicates are prevented by the idempotency keys in §4. Why not event-driven:
 webhooks need an instance change (business rule or outbound REST) and a public endpoint; a tick is
 replayable and good enough for a demo where time is simulated.
