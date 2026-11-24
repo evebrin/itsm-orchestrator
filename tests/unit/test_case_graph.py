@@ -34,7 +34,8 @@ def instance(n=8):
 def ctx_for(tmp_path, llm_on):
     inst, incs = instance()
     audit = Audit(tmp_path / "a.jsonl")
-    clients = {k: SNClient(PDI, k, "pw", identity=f"syn.svc.e2e_{k}", audit=audit, session=inst, dry_run=True)
+    clients = {k: SNClient(PDI, k, "pw", identity=f"syn.svc.e2e_{k}", audit=audit, session=inst, dry_run=True,
+                        duty=None if k == "admin" else k)
                for k in ("admin", "problem", "incident")}
     choices = tmp_path / "inst.json"
     code = {"value": "Workaround provided", "label": "Workaround provided"}

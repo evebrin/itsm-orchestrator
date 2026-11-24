@@ -50,12 +50,14 @@ def dry_run(run_id: str, case_key: str, var: Path = ROOT / "var") -> dict:
     audit = Audit(var / f"audit_dryrun_{run_id}.jsonl", run_id=run_id)
     shared = DryRun()
 
-    def client(user_key: str, identity: str) -> SNClient:
+    def client(user_key: str, identity: str, duty: str | None) -> SNClient:
         return SNClient(s.instance, s.get(f"{user_key}_USER"), s.get(f"{user_key}_PASSWORD"), identity=identity,
-                        audit=audit, secrets=s.secrets(), dry_run=shared)
+                        audit=audit, secrets=s.secrets(), dry_run=shared, duty=duty)
 
-    clients = {"admin": client("SN_ADMIN", "admin"), "problem": client("SN_PROBLEM", s.get("SN_PROBLEM_USER")),
-               "incident": client("SN_INCIDENT", s.get("SN_INCIDENT_USER"))}
+    # admin: metadata reads and the simulator's stream incidents only; every agent identity is held to its duty
+    clients = {"admin": client("SN_ADMIN", "admin", None),
+               "problem": client("SN_PROBLEM", s.get("SN_PROBLEM_USER"), "problem"),
+               "incident": client("SN_INCIDENT", s.get("SN_INCIDENT_USER"), "incident")}
     _llm_env(s)
     inst = pm.instance_file(clients["admin"], var / "pm_instance.json")
     with pm.use(inst, var / "pm-runs"):

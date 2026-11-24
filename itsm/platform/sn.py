@@ -16,6 +16,7 @@ from typing import Any
 
 import requests
 
+from itsm.platform import sod
 from itsm.platform.audit import Audit
 from itsm.platform.settings import PDI_URL, redact
 
@@ -66,7 +67,7 @@ class DryRun:
 class SNClient:
     def __init__(self, instance: str, user: str, password: str, *, identity: str, audit: Audit,
                  secrets: list[str] | None = None, session: requests.Session | None = None,
-                 timeout: float = 60, sleep=time.sleep, dry_run: bool | DryRun = False) -> None:
+                 timeout: float = 60, sleep=time.sleep, dry_run: bool | DryRun = False, duty: str | None = None) -> None:
         if not PDI_URL.fullmatch(instance):
             raise SNError("refusing a host that is not a Personal Developer Instance")
         self.instance, self.identity, self.audit = instance, identity, audit
@@ -77,12 +78,19 @@ class SNClient:
         self.timeout, self._sleep = timeout, sleep
         self.dry_run = dry_run if isinstance(dry_run, DryRun) else (DryRun() if dry_run else None)
         self.planned: list[dict] = []
+        self.duty = duty  # a runtime identity's duty (itsm.platform.sod); None for admin and probes
+        if duty is not None:
+            sod.allowed(duty, "GET", "/")  # an unknown duty fails here, not at the first write
 
     # ---- low level ---------------------------------------------------------------------------
     def request(self, method: str, path: str, *, purpose: str, params: dict | None = None,
                 json: dict | None = None) -> tuple[int, Any]:
         """(status, parsed result). Raises SNError for errors other than 401/403/404, which are returned
-        so a probe can assert a refusal."""
+        so a probe can assert a refusal. A write outside the client's duty raises DutyError; nothing is sent."""
+        if self.duty and method != "GET" and not sod.allowed(self.duty, method, path):
+            self.audit.write(practice="platform", node="sod", identity=self.identity, action=f"{method} {path}",
+                             record=purpose, result=f"refused: outside the {self.duty} duty", harmful=True)
+            raise sod.DutyError(f"{self.identity} ({self.duty}) may not {method} {sod.target(method, path)}")
         if self.dry_run and method != "GET":
             self.planned.append({"identity": self.identity, "method": method, "path": path, "purpose": purpose,
                                  "params": params, "json": json})

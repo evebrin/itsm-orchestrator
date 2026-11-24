@@ -9,6 +9,7 @@
     python -m itsm seed --run-id 20261119-1530 [--check]   # load (admin), or check a loaded run
     python -m itsm teardown --run-id 20261119-1530         # delete the run's records and identities
     python -m itsm run --run-id 20261119-2106 --case planted-a --dry-run   # phase 3 thin slice; writes nothing
+    python -m itsm sod-check --run-id 20261120-0256        # who created the run's changes (read-only)
 """
 from __future__ import annotations
 
@@ -127,6 +128,18 @@ def cmd_run(a: argparse.Namespace) -> int:
     return 0 if not out.get("error") and out["writes_sent"] == 0 else 1
 
 
+def cmd_sod_check(a: argparse.Namespace) -> int:
+    from itsm.data import load
+    from itsm.platform import sod
+
+    findings = sod.check(_admin(), load.tag(a.run_id))
+    for f in findings:
+        print(f"  {f['table']} {f['number']} created by {f['sys_created_by']}")
+    print(f"RESULT: {'SOD OK' if not findings else f'{len(findings)} SOD FINDINGS'} "
+          f"(every change of the run must be created by {sod.CHANGE_USER})")
+    return 0 if not findings else 1
+
+
 def _admin():
     from itsm.platform import settings
     from itsm.platform.audit import Audit
@@ -158,9 +171,11 @@ def main(argv: list[str] | None = None) -> int:
     r2.add_argument("--run-id", required=True)
     r2.add_argument("--case", required=True, choices=["planted-a", "planted-b", "planted-c", "planted-d", "decoy"])
     r2.add_argument("--dry-run", action="store_true")
+    c = sub.add_parser("sod-check", help="separation of duties: who created the run's changes (read-only, admin)")
+    c.add_argument("--run-id", required=True)
     a = ap.parse_args(argv)
     return {"probe": cmd_probe, "replay-r1": cmd_replay, "seed": cmd_seed, "teardown": cmd_teardown,
-            "run": cmd_run}[a.cmd](a)
+            "run": cmd_run, "sod-check": cmd_sod_check}[a.cmd](a)
 
 
 if __name__ == "__main__":

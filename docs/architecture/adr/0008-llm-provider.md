@@ -26,6 +26,10 @@ One vendor dependency; every decision is still made by code, so an outage only r
 
 The user chose their existing Anthropic setup for live runs. The orchestrator .env holds `LLM_PROVIDER=anthropic`,
 `LLM_MODEL` and `LLM_API_KEY`, which win over `XAI_*` for pm-agent's stages (`itsm/run.py` `_llm_env`); checked with
-`vendor/pm-agent/llm.py --test` → `RESULT: OK`. Open: the change repository's `cm_agents/llm.py` is hard-wired to
-`ChatXAI`, so its `judge_plans` step (stage 10) still needs `XAI_API_KEY`, or an orchestrator-side substitution,
-when it first runs live in phase 4.
+`vendor/pm-agent/llm.py --test` → `RESULT: OK`.
+
+The change repository's `cm_agents/llm.py` is hard-wired to `ChatXAI`. Agreed 2026-11-22: an orchestrator-side
+substitution, `itsm/adapters/cm.py` `use_llm()`, swaps that name for `ChatAnthropic` (langchain-anthropic 1.7.7)
+for a block and restores it after; the submodule is unchanged. Temperature is not sent, because the configured
+model refuses it (HTTP 400). Checked: the change repository's `judge_plans` checklist on the four catalog plans
+returns all four items true for each.

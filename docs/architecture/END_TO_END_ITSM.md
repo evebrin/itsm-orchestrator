@@ -262,7 +262,7 @@ flowchart TD
 ### 3.5 Practice boundaries enforced
 
 - **Incident never waits**: the tick graph resolves incidents in the same tick, and no tick node reads the case graph's state (check: scenario E2E-6 resolves incidents while the kill switch stops approvals).
-- **Problem never deploys**: the problem identity has no change write role (probe P7 expects HTTP 403 on `POST /api/sn_chg_rest/change/normal`).
+- **Problem never deploys**: the problem identity has no change write role (probe P7 expects HTTP 403 on `POST /api/sn_chg_rest/change/normal`). **P6/P7 fell back** (the `itil` role lets the incident and problem identities create normal changes), so two code safeguards stand in (agreed 2026-11-22, `itsm/platform/sod.py`): every runtime client has a duty and refuses, before sending and in a dry run too, any write outside that duty's tables (audited as harmful); and `itsm sod-check --run-id <id>` fails if any change of the run was created by anyone but `syn.svc.change_agents`.
 - **Change never changes the diagnosis**: the change identity has no problem write role (probe P8 expects a refused write to `problem.cause_notes`).
 
 ---
