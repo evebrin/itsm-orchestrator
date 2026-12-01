@@ -19,12 +19,12 @@ STATE_API_OPS = ("move", "publish_article")   # pm-agent's state API (state_api.
 # duty -> {method: tables it may write}; anything not listed is refused
 DUTIES: dict[str, dict[str, frozenset[str]]] = {
     "incident": {"PATCH": frozenset({"incident"})},
-    "problem": {"POST": frozenset({"problem", "kb_knowledge"}),
-                "PATCH": frozenset({"problem", "incident", "kb_knowledge"})},
+    "problem": {"POST": frozenset({"problem", "kb_knowledge", "kb_template_known_error_article"}),
+                "PATCH": frozenset({"problem", "incident", "kb_knowledge", "kb_template_known_error_article"})},
     "approver": {"PATCH": frozenset({"sysapproval_approver"})},
 }
 CHANGE_TABLES = ("change_request",)
-CHANGE_USER = "syn.svc.change_agents"
+CHANGE_USER = "syn.svc.e2e_change"  # the orchestrator's change identity (seed), roles of syn.svc.change_agents
 
 
 class DutyError(PermissionError):

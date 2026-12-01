@@ -55,7 +55,7 @@ def test_seed_check_and_teardown_leave_nothing_and_touch_nothing_else(tmp_path, 
     assert all(ok for _, ok, _ in load.check(admin, RUN, var=tmp_path / "var"))
 
     users = inst.rows("sys_user", "user_nameSTARTSWITHsyn.svc.e2e_")
-    assert sorted(u["user_name"] for u in users) == [f"syn.svc.e2e_{d}" for d in ("approver", "incident", "problem")]
+    assert sorted(u["user_name"] for u in users) == [f"syn.svc.e2e_{d}" for d in ("approver", "change", "incident", "problem")]
     assert all(u["web_service_access_only"] == "true" for u in users)
     approver = next(u for u in users if u["user_name"].endswith("approver"))
     assert len(inst.rows("sys_user_grmember", f"user={approver['sys_id']}")) >= len(APPROVER_GROUPS)
@@ -68,10 +68,34 @@ def test_seed_check_and_teardown_leave_nothing_and_touch_nothing_else(tmp_path, 
 
     out = load.teardown(admin, RUN, var=tmp_path / "var")
     assert not any(out["left"].values()) and all(out["untagged_unchanged"].values())
-    assert out["deleted"]["incident"] == len(history) and out["deleted"]["sys_user"] == 3
+    assert out["deleted"]["incident"] == len(history) and out["deleted"]["sys_user"] == 4
     assert [r["sys_id"] for r in inst.tables["incident"]] == ["other1", "other2"]   # look-alike tag untouched
     assert not inst.rows("sys_user_has_role") and not inst.rows("sys_user_grmember")
     assert (tmp_path / "var" / f"seed_{RUN}.torn-down.json").exists()
+
+
+def test_add_identity_to_a_run_seeded_without_it(tmp_path):
+    inst = larkspur_instance()
+    admin = admin_for(inst, tmp_path)
+    env, var = tmp_path / ".env", tmp_path / "var"
+    env.write_text("SN_ADMIN_PASSWORD=pw\n")
+    load.seed(admin, RUN, env_path=env, var=var)
+    m = json.loads((var / f"seed_{RUN}.json").read_text())   # as a run seeded before the change identity existed
+    change = m["identities"].pop("change")
+    (var / f"seed_{RUN}.json").write_text(json.dumps(m))
+    for table, ids in (("sys_user_has_role", change["roles"]), ("sys_user", [change["sys_id"]])):
+        inst.tables[table] = [r for r in inst.tables[table] if r["sys_id"] not in ids]
+    ident = load.add_identity(admin, RUN, "change", env_path=env, var=var)
+    assert ident["user"] == "syn.svc.e2e_change" and len(ident["roles"]) == len(ROLES["change"])
+    assert dotenv_values(env)["SN_CHANGE_USER"] == "syn.svc.e2e_change" and dotenv_values(env)["SN_CHANGE_PASSWORD"]
+    assert json.loads((var / f"seed_{RUN}.json").read_text())["identities"]["change"]["sys_id"] == ident["sys_id"]
+    with pytest.raises(load.SeedError, match="already has"):
+        load.add_identity(admin, RUN, "change", env_path=env, var=var)
+    inst.tables["sys_ws_definition"] = [{"sys_id": "ws1", "name": load.STATE_API}, {"sys_id": "ws2", "name": "Someone's API"}]
+    inst.tables["sys_ws_operation"] = [{"sys_id": "op1", "web_service_definition.name": load.STATE_API}]
+    out = load.teardown(admin, RUN, var=var, state_api=True)
+    assert out["deleted"]["sys_user"] == 4 and out["deleted"]["sys_ws_definition"] == 1 and out["left"]["sys_ws_definition"] == 0
+    assert [r["sys_id"] for r in inst.tables["sys_ws_definition"]] == ["ws2"] and not inst.tables["sys_ws_operation"]
 
 
 def test_a_run_is_seeded_once(tmp_path):

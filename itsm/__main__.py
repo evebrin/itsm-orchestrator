@@ -7,8 +7,11 @@
     python -m itsm replay-r1 --run-id 20261029-192408 [--pm-home ~/pm-agent]
     python -m itsm seed --run-id 20261119-1530 --dry-run   # what would be loaded; sends no request
     python -m itsm seed --run-id 20261119-1530 [--check]   # load (admin), or check a loaded run
+    python -m itsm seed --run-id 20261119-1530 --add-identity change   # an identity the run was seeded without
     python -m itsm teardown --run-id 20261119-1530         # delete the run's records and identities
     python -m itsm run --run-id 20261119-2106 --case planted-a --dry-run   # phase 3 thin slice; writes nothing
+    python -m itsm run --run-id 20261120-0256 --case planted-a --live      # phase 4: writes to the shared PDI
+    python -m itsm run --run-id 20261120-0256 --case planted-a --live --resume   # continue a case held at approval
     python -m itsm sod-check --run-id 20261120-0256        # who created the run's changes (read-only)
 """
 from __future__ import annotations
@@ -92,6 +95,10 @@ def cmd_seed(a: argparse.Namespace) -> int:
         print(f"  kept for the run, not loaded: {len(p['incidents']) - len(hist)} stream incidents, "
               f"{len(p['catalog'])} fix catalog entries, the ground truth")
         return 0
+    if a.add_identity:
+        ident = load.add_identity(_admin(), a.run_id, a.add_identity)
+        print(f"added {ident['user']} with {len(ident['roles'])} roles; password written to .env (not shown)")
+        return 0
     admin = _admin()
     if a.check:
         rows = load.check(admin, a.run_id)
@@ -109,7 +116,7 @@ def cmd_seed(a: argparse.Namespace) -> int:
 def cmd_teardown(a: argparse.Namespace) -> int:
     from itsm.data import load
 
-    out = load.teardown(_admin(), a.run_id)
+    out = load.teardown(_admin(), a.run_id, state_api=a.state_api)
     print("deleted: " + (", ".join(f"{n} {t}" for t, n in out["deleted"].items()) or "nothing"))
     print(f"left: {out['left']}; records this project did not create unchanged: {out['untagged_unchanged']}")
     ok = not any(out["left"].values()) and (out["untagged_unchanged"] is None or all(out["untagged_unchanged"].values()))
@@ -118,9 +125,26 @@ def cmd_teardown(a: argparse.Namespace) -> int:
 
 
 def cmd_run(a: argparse.Namespace) -> int:
-    if not a.dry_run:
-        print("only --dry-run exists until phase 4")
+    if a.dry_run == a.live:
+        print("choose one of --dry-run or --live")
         return 2
+    if a.resume and not a.live:
+        print("--resume needs --live")
+        return 2
+    if a.live:
+        from itsm import live
+
+        out = live.run(a.run_id, a.case, resume=a.resume)
+        if out.get("error"):
+            print(f"{out['case']}: {out['error']}")
+            return 1
+        print(f"live {out['case_id']} ({out['case']}): problem {out['problem']}, change {out['change']}, clock {out['clock']}")
+        for d in out["decisions"] or []:
+            print(f"  {d['node']:13} {d['rule']:5} {d['result']}: {d['reason'][:110]}")
+        print(f"incident stages: {out['incident_ticks']}; writes sent: {out['writes']}; out-of-duty refusals: "
+              f"{len(out['refused'])}; separation of duties: {'OK' if not out['sod'] else out['sod']}")
+        print(f"RESULT: {out['terminal']}")
+        return 0 if out["terminal"] == "closed_fix_applied" and not out["refused"] and not out["sod"] else 1
     from itsm.run import dry_run, print_report
 
     out = dry_run(a.run_id, a.case)
@@ -165,12 +189,16 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--run-id", required=True)
     s.add_argument("--dry-run", action="store_true", help="print what would be loaded; send nothing")
     s.add_argument("--check", action="store_true", help="check a loaded run against its manifest")
+    s.add_argument("--add-identity", choices=["incident", "problem", "change"], help="add one identity to a seeded run")
     t = sub.add_parser("teardown", help="delete a run's records and identities (admin)")
     t.add_argument("--run-id", required=True)
-    r2 = sub.add_parser("run", help="drive one case through the case graph (phase 3: --dry-run only)")
+    t.add_argument("--state-api", action="store_true", help="also remove pm-agent's state API (shared by every run)")
+    r2 = sub.add_parser("run", help="drive one case through the case graph")
     r2.add_argument("--run-id", required=True)
     r2.add_argument("--case", required=True, choices=["planted-a", "planted-b", "planted-c", "planted-d", "decoy"])
-    r2.add_argument("--dry-run", action="store_true")
+    r2.add_argument("--dry-run", action="store_true", help="read the instance, plan every write, send none")
+    r2.add_argument("--live", action="store_true", help="phase 4: send the writes (one case, the shared PDI)")
+    r2.add_argument("--resume", action="store_true", help="with --live: continue a case held at the approval step")
     c = sub.add_parser("sod-check", help="separation of duties: who created the run's changes (read-only, admin)")
     c.add_argument("--run-id", required=True)
     a = ap.parse_args(argv)

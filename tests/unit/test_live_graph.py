@@ -1,0 +1,280 @@
+"""Phase 4 offline: the live case graph against a fake instance and a fake change graph.
+
+Checks the wiring a live run depends on before it touches the shared PDI: problem states move only through the
+state API, the approver approves only its own rows and only after A1, go/no-go waits for the planned start,
+closure waits for the window, and no identity writes outside its duty."""
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from urllib.parse import urlparse
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
+
+from itsm import live, tick
+from itsm.adapters import pm
+from itsm.case import Ctx
+from itsm.data.generate import plan
+from itsm.platform import policy
+from itsm.platform.audit import Audit
+from itsm.platform.clock import Clock
+from itsm.platform.sn import SNClient
+from tests.unit.fake_instance import FakeInstance
+from tests.unit.fakes import FakeResp
+
+PDI = "https://dev000001.service-now.com"
+TAG = "SYN-E2E-20261120-0256"
+CASE = f"{TAG}-P01"
+T0 = datetime(2026, 10, 27, 5, tzinfo=UTC)
+STATES = ["New", "Assess", "Root Cause Analysis", "Fix in Progress", "Resolved", "Closed"]
+PROBLEM_STATE = {label: str(101 + i) for i, label in enumerate(STATES)}
+NOTES = ["df -h on syn-ful-db-prd-01 shows /data at 96% used; /data/db_log is 41 GB.",
+         "db_log keeps growing; no log rotation seems to run on syn-ful-db-prd-01.",
+         "Same as last time: /data filled up by database logs, purged manually."]
+
+
+class Instance(FakeInstance):
+    """FakeInstance plus pm-agent's state API (move one state along the model, publish an article), and the PDI's
+    silent drop: a write to a closed incident from anyone but `linkers` answers 200 and changes nothing."""
+    linkers = ("admin",)
+
+    def request(self, method, url, params=None, json=None, timeout=None):
+        path = urlparse(url).path
+        if method == "PATCH" and "/table/incident/" in path and (self.auth or ("",))[0] not in self.linkers:
+            row = next((r for r in self.tables["incident"] if r["sys_id"] == path.rsplit("/", 1)[1]), None)
+            if row and row["state"] == "7":
+                self.calls.append((method, path, params, json, self.auth[0] if self.auth else None))
+                return FakeResp(200, dict(row))
+        if path.startswith("/api/x_pm/pm_state/"):
+            self.calls.append((method, path, params, json, self.auth[0] if self.auth else None))
+            if path.endswith("/publish_article"):
+                next(r for r in self.tables["kb_knowledge"] if r["sys_id"] == json["sys_id"])["workflow_state"] = "published"
+                return FakeResp(200, {"ok": True, "workflow_state": "published"})
+            row = next(r for r in self.tables["problem"] if r["sys_id"] == json["sys_id"])
+            order = list(PROBLEM_STATE.values())
+            if order.index(json["state"]) != order.index(row["state"]) + 1:
+                return FakeResp(409, {"ok": False, "error": "no such transition"})
+            row.update(json.get("fields") or {}, state=json["state"])
+            return FakeResp(200, {"ok": True, "state": json["state"]})
+        out = super().request(method, url, params, json, timeout)
+        if method == "POST" and path.endswith("/kb_template_known_error_article"):   # the child table shows in kb_knowledge
+            row = self.tables["kb_template_known_error_article"][-1]
+            row["number"] = "KB0010001"
+            self.tables.setdefault("kb_knowledge", []).append(row)
+        if method == "POST" and path.endswith("/problem"):
+            self.tables["problem"][-1].update(number="PRB0050001", state=PROBLEM_STATE["New"])
+        return out
+
+
+class As:
+    """One client's session on the shared fake: its own credentials, as each client has on the PDI."""
+
+    def __init__(self, inst):
+        self.inst, self.headers, self.auth = inst, {}, None
+
+    def request(self, *args, **kwargs):
+        self.inst.auth = self.auth
+        return self.inst.request(*args, **kwargs)
+
+
+class FakeChange:
+    """The change graph's interrupts in order: Assess, Authorize, go/no-go, then deployed and closed. As LangGraph
+    does, an empty resume value is no resume; `deaf` ignores every resume (a change graph that never re-reads)."""
+
+    def __init__(self, inst):
+        self.inst, self.at, self.resumes, self.deaf = inst, None, [], False
+        self.values = {}
+
+    def invoke(self, arg, config):
+        if isinstance(arg, Command):
+            self.resumes.append(arg.resume)
+            if not arg.resume or self.deaf:
+                return
+            if self.at in ("assess", "authorize"):
+                mine = [r for r in self.inst.tables["sysapproval_approver"] if r["approver"] == "appr1"
+                        and r["step"] == self.at]
+                if all(r["state"] == "approved" for r in mine):
+                    self.at = "authorize" if self.at == "assess" else "go"
+                    if self.at == "authorize":
+                        self.inst.tables["sysapproval_approver"].append(
+                            {"sys_id": "ap2", "sysapproval": "chg1", "approver": "appr1", "state": "requested", "step": "authorize"})
+            elif self.at == "go":
+                self.at = None
+                self.values["deployment"] = {"outcome": "verified"}
+                self.inst.tables["change_request"][0].update(state="3", close_code="successful")
+            return
+        self.inst.tables.setdefault("change_request", []).append({"sys_id": "chg1", "number": "CHG0040001",
+                                                                  "correlation_id": CASE, "sys_created_by": "syn.svc.e2e_change"})
+        self.inst.tables.setdefault("sysapproval_approver", []).append(
+            {"sys_id": "ap1", "sysapproval": "chg1", "approver": "appr1", "state": "requested", "step": "assess"})
+        start = T0 + timedelta(days=2)
+        self.values = {"change_sys_id": "chg1", "change_number": "CHG0040001", "change_type": "normal",
+                       "request": arg["request"], "risk": {"tier": "low"}, "service": "SYN Order Fulfillment",
+                       "impacted_service_names": ["SYN Order Fulfillment"],
+                       "schedule": {"start": start.strftime("%Y-%m-%d %H:%M:%S"),
+                                    "end": (start + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+                                    "blocks": [], "conflict_types": []}}
+        self.at = "assess"
+
+    def get_state(self, config):
+        kind = {"assess": "authorization", "authorize": "authorization", "go": "go_no_go"}.get(self.at)
+        tasks = [SimpleNamespace(interrupts=[SimpleNamespace(value={"kind": kind, "step": self.at})])] if kind else []
+        return SimpleNamespace(values=self.values, tasks=tasks)
+
+
+def choices(tmp_path):
+    def c(*labels, values=None):
+        return [{"value": (values or {}).get(lab, lab), "label": lab} for lab in labels]
+    doc = {"choices": {"problem.state": c(*STATES, values=PROBLEM_STATE),
+                       "problem.resolution_code": c("Fix Applied", values={"Fix Applied": "fix_applied"}),
+                       "incident.state": c("New", "In Progress", "On Hold", "Resolved", "Closed", "Canceled",
+                                           values={"New": "1", "In Progress": "2", "On Hold": "3", "Resolved": "6",
+                                                   "Closed": "7", "Canceled": "8"}),
+                       "incident.close_code": c("Solution provided", "Workaround provided"),
+                       "change_request.state": c("Closed", values={"Closed": "3"})}}
+    path = tmp_path / "inst.json"
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def setup(tmp_path, monkeypatch, tier="low"):
+    t0 = datetime(2026, 10, 1, 14, tzinfo=UTC)
+    incs = [{"sys_id": f"i{k}", "number": f"INC{k:04d}", "correlation_id": TAG, "short_description": "Fulfillment queries timing out",
+             "opened_at": (t0 + timedelta(days=k)).strftime("%Y-%m-%d %H:%M:%S"), "cmdb_ci": "ci1", "business_service": "",
+             "category": "database", "subcategory": "", "priority": "3", "caller_id": f"u{k % 3}", "close_code": "Workaround provided",
+             "close_notes": NOTES[k % 3], "work_notes": NOTES[k % 3], "assignment_group": "g1",
+             "state": "7" if k < 6 else "6"} for k in range(8)]               # 6 closed, as the seed's history is
+    ci = {"sys_id": "ci1", "name": "syn-ful-db-prd-01", "sys_class_name": "cmdb_ci_db_instance"}
+    inst = Instance({"incident": incs, "cmdb_ci": [ci],
+                     "problem": [], "sys_user_grmember": [{"sys_id": "m1", "group": "g1", "user": "appr1"},
+                                                          {"sys_id": "m2", "group": "g1", "user": "u7"}],
+                     "sys_user": [{"sys_id": "appr1", "user_name": "syn.svc.e2e_approver", "active": "true"},
+                                  {"sys_id": "u7", "user_name": "syn.ana.ruiz", "active": "true"}],
+                     "kb_knowledge_base": [{"sys_id": "kb1", "title": "Known Error", "active": "true"}],
+                     "sys_user_group": [{"sys_id": "g9", "name": "SYN Service Desk"}]})
+    audit = Audit(tmp_path / "a.jsonl")
+    duties = {"admin": None, "incident": "incident", "problem": "problem", "approver": "approver"}
+    clients = {k: SNClient(PDI, k, "pw", identity=f"syn.svc.e2e_{k}", audit=audit, session=As(inst), duty=d)
+               for k, d in duties.items()}
+    return inst, clients, incs, audit
+
+
+def run_live(tmp_path, monkeypatch, tier="low", linkers=("admin",), deaf=False, then_resume=False):
+    inst, clients, incs, audit = setup(tmp_path, monkeypatch)
+    inst.linkers = linkers
+    with pm.use(choices(tmp_path), tmp_path / "runs"):
+        import rca_agent
+        import state_api
+
+        monkeypatch.setattr(state_api, "_path", lambda op="/move": "/api/x_pm/pm_state" + op)
+        real = rca_agent.analyse
+
+        def agreeing_llm(ev, engine):
+            r = real(ev, "fallback")
+            if engine == "llm":
+                r = {**r, "engine": "llm", "evidence": [f"{i['number']}: x" for i in ev["incidents"][:3]]}
+            return r
+        monkeypatch.setattr(rca_agent, "analyse", agreeing_llm)
+        view = pm.View(clients["problem"], "test")
+        world = pm.world(view, TAG)
+        clock = Clock(T0)
+        ctx = Ctx(tag=TAG, policy=policy.load(), clock=clock, catalog=plan()["catalog"], clients=clients, view=view,
+                  world=world, llm=True)
+        w = tick.World(seed=42, stream=[], history=[], refs={}, codes={"planted": "Workaround provided",
+                                                                       "other": "Solution provided"}, new_state="1")
+        fake = FakeChange(inst)
+        fake.deaf = deaf
+        if tier != "low":
+            orig = fake.invoke
+
+            def invoke(arg, config):
+                orig(arg, config)
+                fake.values.setdefault("risk", {})["tier"] = tier
+            fake.invoke = invoke
+        monkeypatch.setattr(live, "APPROVAL_SETTLE_SECONDS", 0)
+        monkeypatch.setattr(live, "_new_blocking_conflict", lambda values: False)   # needs a change session
+        lv = live.Live(ctx, w, fake, "appr1", "a")
+        graph = live.build(lv, MemorySaver())
+        cand = {"id": "C1", "title": "Recurring database incidents on syn-ful-db-prd-01", "where": "syn-ful-db-prd-01",
+                "incident_count": len(incs), "peak_14d": 8, "confidence": "High", "cmdb_ci": "ci1", "incidents": incs,
+                "assignment_group": "g1"}
+        config = {"configurable": {"thread_id": CASE}}
+        graph.invoke({"schema": "case/v1", "case_id": CASE, "run_id": "r", "candidate": cand, "decisions": [],
+                      "terminal": None}, config)
+        waits = []
+
+        def drive():
+            while True:
+                pending = [i.value for t in graph.get_state(config).tasks for i in t.interrupts]
+                if not pending:
+                    return
+                waits.append(pending[0]["why"])
+                until = datetime.fromisoformat(pending[0]["until"])
+                clock.advance((until - clock.now).total_seconds() / 3600)
+                graph.invoke(Command(resume={"now": clock.sn()}), config)
+        drive()
+        if then_resume:
+            lv.held = graph.get_state(config).values
+            fake.deaf = False
+            live.resume_held(graph, config, clock, lambda until: None)
+            drive()
+        return inst, graph.get_state(config).values, waits, fake, audit, lv
+
+
+def test_main_path_closes_the_problem_with_every_rule_deciding(tmp_path, monkeypatch):
+    inst, final, waits, fake, audit, lv = run_live(tmp_path, monkeypatch)
+    assert final["terminal"] == "closed_fix_applied", final["decisions"]
+    assert waits == ["the change's planned start", "the end of the verification window"]
+    p = inst.tables["problem"][0]
+    assert p["state"] == PROBLEM_STATE["Closed"] and p["rfc"] == "chg1" and p["known_error"] == "true"
+    assert p["correlation_id"] == CASE and p["assigned_to"] == "u7"        # owner is a person, not a service identity
+    assert {i["parent"] for i in inst.tables["incident"]} == {p["sys_id"]}
+    art = inst.tables["kb_knowledge"][0]
+    assert art["short_description"].startswith(f"[{CASE}] Known error:") and art["workflow_state"] == "published"
+    assert [r["state"] for r in inst.tables["sysapproval_approver"]] == ["approved", "approved"]
+    rules = [(d["rule"], d["result"]) for d in final["decisions"]]
+    assert ("A1", "approve") in rules and ("G1", "go") in rules and ("C1", "close") in rules
+    assert fake.resumes[-1]["decision"] == "go" and fake.resumes[-1]["by"] == live.GO_NO_GO
+    assert not [r for r in audit.rows if r["node"] == "sod"]                 # nobody wrote outside its duty
+    assert lv.world.fixed["a"] == T0 + timedelta(days=2)                     # the fixed cluster stops recurring
+
+
+def test_high_risk_is_held_and_its_row_stays_requested(tmp_path, monkeypatch):
+    inst, final, waits, fake, audit, _ = run_live(tmp_path, monkeypatch, tier="high")
+    assert final["terminal"] == "held_change" and waits == []
+    row = inst.tables["sysapproval_approver"][0]
+    assert row["state"] == "requested" and "A1 hold" in row["comments"] and "above delegated authority" in row["comments"]
+    assert inst.tables["problem"][0]["state"] == PROBLEM_STATE["Fix in Progress"]
+
+
+
+def test_links_the_instance_drops_hold_the_case_before_the_analysis(tmp_path, monkeypatch):
+    inst, final, waits, fake, audit, _ = run_live(tmp_path, monkeypatch, linkers=())
+    assert final["terminal"] == "held_link_failed" and waits == [] and fake.resumes == []
+    assert final["decisions"][-1]["reason"] == "2 of 8 incident links held"
+    assert "2 of 8 incident links held" in inst.tables["problem"][0]["work_notes"]
+    assert inst.tables["problem"][0]["state"] == PROBLEM_STATE["New"]        # not moved to Assess
+
+
+def test_every_change_graph_resume_carries_a_value(tmp_path, monkeypatch):
+    _, final, _, fake, _, _ = run_live(tmp_path, monkeypatch)
+    assert final["terminal"] == "closed_fix_applied" and fake.resumes and all(fake.resumes)
+
+
+def test_a_case_held_at_approval_resumes_and_closes(tmp_path, monkeypatch):
+    inst, final, waits, fake, audit, lv = run_live(tmp_path, monkeypatch, deaf=True, then_resume=True)
+    assert lv.held["terminal"] == "held_change"
+    assert lv.held["decisions"][-1]["reason"] == "assess: the approval did not move the change"
+    assert final["terminal"] == "closed_fix_applied", final["decisions"]
+    nodes = [(d["node"], d["rule"], d["result"]) for d in final["decisions"]]
+    assert ("resume", "—", "resumed") in nodes
+    assert [n for n in nodes if n[1] == "A1"] == [("approve", "A1", "approve")] * 2   # assess once, then authorize
+    assert [r["state"] for r in inst.tables["sysapproval_approver"]] == ["approved", "approved"]
+    assert waits == ["the change's planned start", "the end of the verification window"]
+
+
+def test_only_a_case_held_at_approval_can_be_resumed():
+    assert live.resumable({"terminal": "held_change", "decisions": [{"node": "approve"}]}) is None
+    assert "not held at the approval step" in live.resumable({"terminal": "held_change", "decisions": [{"node": "go_no_go"}]})
+    assert "not held at the approval step" in live.resumable({"terminal": "held_rca_unconfirmed",
+                                                              "decisions": [{"node": "rca_confirm"}]})

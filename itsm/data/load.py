@@ -3,9 +3,11 @@
 seed
 - refuses if the run tag already has incidents;
 - records baseline counts of records this project did not create;
-- creates the three runtime identities the orchestrator owns (`syn.svc.e2e_incident`, `_problem`, `_approver`;
-  web service access only, passwords set through the display value so the platform hashes them, written to
-  .env and never printed); the change identity `syn.svc.change_agents` belongs to the change repository;
+- creates the four runtime identities the orchestrator owns (`syn.svc.e2e_incident`, `_problem`, `_change`,
+  `_approver`; web service access only, passwords set through the display value so the platform hashes them,
+  written to .env and never printed). `_change` has the roles of the change repository's own
+  `syn.svc.change_agents` (decided 2026-11-27: that account's password is its owner's, so it is not used);
+  `add_identity` adds one identity to a run seeded before it existed;
 - loads the 60-day history as resolved incidents tagged `SYN-E2E-<run_id>`; the live stream, the fix catalog and
   the ground truth are saved in the manifest for the run, not loaded;
 - writes `var/seed_<run_id>.json` after every step, so a teardown after a failure finds everything.
@@ -29,7 +31,7 @@ from itsm.probes import APPROVER_GROUPS, ROLES
 
 RUN_ID = re.compile(r"^\d{8}-\d{4}$")
 USER_PREFIX = "syn.svc.e2e_"
-DUTIES = ("incident", "problem", "approver")
+DUTIES = ("incident", "problem", "change", "approver")
 ENV_KEYS = {d: (f"SN_{d.upper()}_USER", f"SN_{d.upper()}_PASSWORD") for d in DUTIES}
 CLOSE_LABELS = {"planted": "Workaround provided", "other": "Solution provided"}  # P12 read these labels
 CHANGE_CHILDREN = (("sysapproval_approver", "sysapproval"), ("sysapproval_group", "parent"),
@@ -134,28 +136,7 @@ def seed(admin: SNClient, run_id: str, *, env_path: Path | None = None, var: Pat
     groups.update(_ids(admin, "sys_user_group", "name", set(approver_groups) - set(groups), "metadata: groups"))
     env = {}
     for duty in DUTIES:
-        user, password = USER_PREFIX + duty, secrets.token_urlsafe(24) + "aA1!"
-        if admin.count("sys_user", f"user_name={user}", purpose="metadata: identity free"):
-            raise SeedError(f"user {user} already exists; tear down the earlier run first")
-        status, row = admin.create("sys_user", {"user_name": user, "first_name": "SYN E2E", "last_name": duty,
-                                                "web_service_access_only": "true", "active": "true",
-                                                "user_password": password}, purpose=f"setup: identity {user}",
-                                   display_input=True)
-        if status not in (200, 201):
-            raise SeedError(f"could not create {user} (HTTP {status})")
-        ident = {"user": user, "sys_id": _value(row["sys_id"]), "roles": [], "memberships": []}
-        m["identities"][duty] = ident
-        _save(m, path)
-        for role in ROLES[duty]:
-            rid = _ids(admin, "sys_user_role", "name", {role}, f"metadata: role {role}")[role]
-            _, r = admin.create("sys_user_has_role", {"user": ident["sys_id"], "role": rid}, purpose=f"setup: role {role} for {user}")
-            ident["roles"].append(_value(r.get("sys_id")))
-        for g in approver_groups if duty == "approver" else ():
-            _, r = admin.create("sys_user_grmember", {"user": ident["sys_id"], "group": groups[g]},
-                                purpose=f"setup: {user} in {g}")
-            ident["memberships"].append(_value(r.get("sys_id")))
-        _save(m, path)
-        env.update({ENV_KEYS[duty][0]: user, ENV_KEYS[duty][1]: password})
+        env.update(_identity(admin, m, path, duty, groups if duty == "approver" else {}, approver_groups))
     write_env(env, env_path)
 
     for r in history:
@@ -181,6 +162,48 @@ def seed(admin: SNClient, run_id: str, *, env_path: Path | None = None, var: Pat
     return m
 
 
+def _identity(admin: SNClient, m: dict, path: Path, duty: str, groups: dict[str, str], memberships: list[str]) -> dict:
+    """Create one runtime identity with its roles (and, for the approver, memberships), recording each row in
+    the manifest as it is made. Returns its .env entries; the password is never printed."""
+    user, password = USER_PREFIX + duty, secrets.token_urlsafe(24) + "aA1!"
+    if admin.count("sys_user", f"user_name={user}", purpose="metadata: identity free"):
+        raise SeedError(f"user {user} already exists; tear down the earlier run first")
+    status, row = admin.create("sys_user", {"user_name": user, "first_name": "SYN E2E", "last_name": duty,
+                                            "web_service_access_only": "true", "active": "true",
+                                            "user_password": password}, purpose=f"setup: identity {user}",
+                               display_input=True)
+    if status not in (200, 201):
+        raise SeedError(f"could not create {user} (HTTP {status})")
+    ident = {"user": user, "sys_id": _value(row["sys_id"]), "roles": [], "memberships": []}
+    m["identities"][duty] = ident
+    _save(m, path)
+    for role in ROLES[duty]:
+        rid = _ids(admin, "sys_user_role", "name", {role}, f"metadata: role {role}")[role]
+        _, r = admin.create("sys_user_has_role", {"user": ident["sys_id"], "role": rid}, purpose=f"setup: role {role} for {user}")
+        ident["roles"].append(_value(r.get("sys_id")))
+        _save(m, path)
+    for g in memberships if groups else ():
+        _, r = admin.create("sys_user_grmember", {"user": ident["sys_id"], "group": groups[g]}, purpose=f"setup: {user} in {g}")
+        ident["memberships"].append(_value(r.get("sys_id")))
+        _save(m, path)
+    return {ENV_KEYS[duty][0]: user, ENV_KEYS[duty][1]: password}
+
+
+def add_identity(admin: SNClient, run_id: str, duty: str, *, env_path: Path | None = None, var: Path = ROOT / "var") -> dict:
+    """Add one runtime identity to an already seeded run (not the approver, whose memberships come with seed)."""
+    path = manifest_path(run_id, var)
+    if not path.exists():
+        raise SeedError(f"{path.name} not found: seed the run first")
+    if duty not in DUTIES or duty == "approver":
+        raise SeedError(f"add_identity takes one of {[d for d in DUTIES if d != 'approver']}")
+    m = json.loads(path.read_text())
+    if duty in m["identities"]:
+        raise SeedError(f"run {run_id} already has its {duty} identity")
+    env = _identity(admin, m, path, duty, {}, [])
+    write_env(env, env_path)
+    return m["identities"][duty]
+
+
 def check(admin: SNClient, run_id: str, var: Path = ROOT / "var") -> list[tuple[str, bool, str]]:
     """`itsm seed --check`: the instance holds exactly what the manifest says was loaded."""
     m = json.loads(manifest_path(run_id, var).read_text())
@@ -196,7 +219,10 @@ def check(admin: SNClient, run_id: str, var: Path = ROOT / "var") -> list[tuple[
     return out
 
 
-def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var") -> dict:
+STATE_API = "[PMSYNTH] Problem State"   # pm-agent's state API (state_api.py NAME), shared by every run
+
+
+def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: bool = False) -> dict:
     t = tag(run_id)
     path = manifest_path(run_id, var)
     m = json.loads(path.read_text()) if path.exists() else {"identities": {}, "baseline": None}
@@ -236,9 +262,17 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var") -> dict:
         rows = admin.list("sys_user", f"user_name={ident['user']}", ["sys_id", "user_name"], purpose="cleanup: identity", limit=2)
         drop("sys_user", rows, lambda r, u=ident["user"]: _value(r.get("user_name")) == u)
 
+    if state_api:   # not run-tagged: removed only when asked, by its exact name (pm-agent's state_api.remove)
+        drop("sys_ws_operation", admin.list("sys_ws_operation", f"web_service_definition.name={STATE_API}", ["sys_id"],
+                                            purpose="cleanup: state API operations", limit=10), lambda r: True)
+        drop("sys_ws_definition", admin.list("sys_ws_definition", f"name={STATE_API}", ["sys_id", "name"],
+                                             purpose="cleanup: state API", limit=2),
+             lambda r: _value(r.get("name")) == STATE_API)
     left = {table: _count_run(admin, table, t, "cleanup: residue") for table in ("incident", "problem", "change_request")}
     left["sys_user"] = sum(admin.count("sys_user", f"user_name={i['user']}", purpose="cleanup: residue")
                            for i in m["identities"].values())
+    if state_api:
+        left["sys_ws_definition"] = admin.count("sys_ws_definition", f"name={STATE_API}", purpose="cleanup: residue")
     unchanged = None
     if m.get("baseline"):
         now = _baseline(admin, t)

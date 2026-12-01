@@ -56,6 +56,7 @@ class World:
     codes: dict[str, str]
     new_state: str
     emitted: dict[str, str] = field(default_factory=dict)   # stream key -> incident sys_id, as the simulator made it
+    fixed: dict[str, datetime] = field(default_factory=dict)  # cluster -> when its fix was verified (live run)
 
     def key_of(self, sys_id: str) -> str:
         return next((k for k, i in self.emitted.items() if i == sys_id), sys_id)
@@ -74,7 +75,11 @@ def emit(ctx: Ctx, w: World, now: datetime) -> list[str]:
     """The simulator: callers raise the stream incidents due by `now`. The world's doing, not an agent's."""
     out = []
     for r in w.stream:
-        if r["key"] in w.emitted or datetime.fromisoformat(r["opened_at"]) > now:
+        when = datetime.fromisoformat(r["opened_at"])
+        if r["key"] in w.emitted or when > now:
+            continue
+        if r["cluster"] in w.fixed and when >= w.fixed[r["cluster"]]:   # the fix removed the cause
+            w.emitted[r["key"]] = ""
             continue
         _, row = ctx.clients["admin"].create("incident", {
             "correlation_id": ctx.tag, "short_description": r["short_description"],
@@ -209,7 +214,8 @@ def build(ctx: Ctx, w: World, approvals):
 
 def next_event(w: World, state: TickState, now: datetime) -> datetime | None:
     """The next hour anything happens: a stream incident arrives or an open one is due. A dry run skips idle ticks."""
-    times = [datetime.fromisoformat(r["opened_at"]) for r in w.stream if r["key"] not in w.emitted]
+    times = [datetime.fromisoformat(r["opened_at"]) for r in w.stream if r["key"] not in w.emitted
+             and not (r["cluster"] in w.fixed and datetime.fromisoformat(r["opened_at"]) >= w.fixed[r["cluster"]])]
     for i, r in state.get("open", {}).items():
         times.append(parse_sn(r["opened_at"]) + timedelta(minutes=restore_minutes(w.seed, w.key_of(i))))
     later = [t for t in times if t > now]

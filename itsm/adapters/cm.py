@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from cm_agents import audit as cm_audit
 from cm_agents import llm as cm_llm
@@ -60,3 +61,35 @@ def use_llm(s: settings.Settings, audit: Path = AUDIT) -> Iterator[str]:
         yield provider
     finally:
         cm_llm.ChatXAI, cm_audit.audit_path = saved
+
+
+@contextmanager
+def session(s: settings.Settings, fixtures: dict, run_id: str, var: Path = ROOT / "var") -> Iterator[Any]:
+    """The change graph, built and checkpointed by the orchestrator (D4), as the change identity.
+
+    The change repository's runner would keep checkpoints, the simulator's state and its audit in the submodule's
+    var/ and read a seed fixtures file; here all three live in the orchestrator's var/, per run, and the fixtures
+    are the Larkspur plan regenerated from the same seed (`cm_agents.data.generate.generate`), checked by P0."""
+    from cm_agents.agents import deployment as cm_deployment
+    from cm_agents.agents.context import AgentContext, activate, reset
+    from cm_agents.enablement.policy import load_policy
+    from cm_agents.graphs.change_graph import build_change_graph
+    from cm_agents.servicenow.client import ServiceNowClient
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    cms = cm_settings(s, s.get("SN_CHANGE_USER"), s.get("SN_CHANGE_PASSWORD"))
+    var.mkdir(parents=True, exist_ok=True)
+    sim = var / f"cm_sim_{run_id}.json"
+    saved = cm_deployment.default_path
+    cm_deployment.default_path = lambda: sim
+    client = ServiceNowClient(cms.sn_instance_url, cms.sn_agent_user, cms.sn_agent_password,
+                              secrets=cms.secret_values(), timeout=120)
+    token = activate(AgentContext(cms, client, load_policy(), fixtures))
+    try:
+        with use_llm(s, audit=var / f"cm_audit_{run_id}.jsonl"), \
+                SqliteSaver.from_conn_string(str(var / f"cm_checkpoints_{run_id}.sqlite")) as saver:
+            yield build_change_graph(saver)
+    finally:
+        reset(token)
+        client.close()
+        cm_deployment.default_path = saved
