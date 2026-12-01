@@ -26,7 +26,7 @@ from pathlib import Path
 
 from itsm.data.generate import plan as make_plan
 from itsm.platform.settings import ROOT, write_env
-from itsm.platform.sn import SNClient
+from itsm.platform.sn import SNClient, SNError
 from itsm.probes import APPROVER_GROUPS, ROLES
 
 RUN_ID = re.compile(r"^\d{8}-\d{4}$")
@@ -35,8 +35,14 @@ DUTIES = ("incident", "problem", "change", "approver")
 ENV_KEYS = {d: (f"SN_{d.upper()}_USER", f"SN_{d.upper()}_PASSWORD") for d in DUTIES}
 CLOSE_LABELS = {"planted": "Workaround provided", "other": "Solution provided"}  # P12 read these labels
 CHANGE_CHILDREN = (("sysapproval_approver", "sysapproval"), ("sysapproval_group", "parent"),
-                   ("change_task", "change_request"), ("task_ci", "task"), ("task_cmdb_ci_service", "task"),
+                   ("change_task", "change_request"), ("task_cmdb_ci_service", "task"),
                    ("conflict", "change"), ("chg_policy_applied", "change_request"))
+# the platform removes a task's affected-CI rows with the task and refuses deleting them directly (403 on the shared
+# PDI, 2026-11-30): they are only counted afterwards
+TASK_CASCADED = (("task_ci", "task"),)
+# rows the platform makes on an article whose reference only clears when the article goes (Knowledge assist scan);
+# deleted first; a refusal is reported (the rows stay, their reference cleared) rather than stopping the teardown
+ARTICLE_CHILDREN = (("kb_assist_scan_result", "knowledge_article"),)
 
 
 class SeedError(RuntimeError):
@@ -227,12 +233,19 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: 
     path = manifest_path(run_id, var)
     m = json.loads(path.read_text()) if path.exists() else {"identities": {}, "baseline": None}
     deleted: dict[str, int] = {}
+    refused: dict[str, int] = {}
+    changes: list[str] = []
+    problems: list[str] = []
+    articles: list[str] = []
 
-    def drop(table: str, rows: list[dict], ok) -> None:
+    def drop(table: str, rows: list[dict], ok, optional: bool = False) -> None:
         for r in rows:
             if not ok(r):
                 raise SeedError(f"refusing to delete a {table} row that is not this run's")
             status = admin.delete(table, _value(r["sys_id"]), purpose=f"cleanup: {table}")
+            if optional and status in (401, 403):
+                refused[table] = refused.get(table, 0) + 1
+                continue
             if status not in (200, 204, 404):
                 raise SeedError(f"could not delete {table} (HTTP {status})")
             deleted[table] = deleted.get(table, 0) + 1
@@ -247,13 +260,22 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: 
                 drop(table, admin.list(table, f"{ref}={_value(chg['sys_id'])}", ["sys_id"], purpose=f"cleanup: {table}",
                                        limit=1000), lambda r: True)
             drop("change_request", [chg], tagged)
+            changes.append(_value(chg["sys_id"]))
     for prefix in (f"[{t}]", f"[{t}-"):  # title prefix of the run or of one of its cases
         arts = admin.list("kb_knowledge", f"short_descriptionSTARTSWITH{prefix}", ["sys_id", "short_description"],
                           purpose="cleanup: articles", limit=1000)
+        arts = [a for a in arts if _value(a.get("short_description")).startswith(prefix)]
+        for a in arts:
+            for table, ref in ARTICLE_CHILDREN:
+                drop(table, _list_if_table(admin, table, f"{ref}={_value(a['sys_id'])}"), lambda r: True, optional=True)
         drop("kb_knowledge", arts, lambda r, x=prefix: _value(r.get("short_description")).startswith(x))
+        articles.extend(_value(a["sys_id"]) for a in arts)
     for table in ("problem", "incident"):
         for q in run_queries(t):
-            drop(table, admin.list(table, q, ["sys_id", "correlation_id"], purpose=f"cleanup: {table}", limit=10000), tagged)
+            rows = admin.list(table, q, ["sys_id", "correlation_id"], purpose=f"cleanup: {table}", limit=10000)
+            drop(table, rows, tagged)
+            if table == "problem":
+                problems.extend(_value(r["sys_id"]) for r in rows)
     for ident in m["identities"].values():
         if not ident["user"].startswith(USER_PREFIX):
             raise SeedError("manifest names an identity outside the project prefix")
@@ -271,6 +293,13 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: 
     left = {table: _count_run(admin, table, t, "cleanup: residue") for table in ("incident", "problem", "change_request")}
     left["sys_user"] = sum(admin.count("sys_user", f"user_name={i['user']}", purpose="cleanup: residue")
                            for i in m["identities"].values())
+    left["kb_knowledge"] = sum(admin.count("kb_knowledge", f"short_descriptionSTARTSWITH{x}", purpose="cleanup: residue")
+                               for x in (f"[{t}]", f"[{t}-"))
+    left["sysapproval_approver"] = _count_in(admin, "sysapproval_approver", "sysapproval", changes)
+    for table, ref in TASK_CASCADED:
+        left[table] = _count_in(admin, table, ref, changes + problems)
+    for table, ref in ARTICLE_CHILDREN:
+        left[table] = _count_in(admin, table, ref, articles)
     if state_api:
         left["sys_ws_definition"] = admin.count("sys_ws_definition", f"name={STATE_API}", purpose="cleanup: residue")
     unchanged = None
@@ -279,4 +308,26 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: 
         unchanged = {k: now[k] == v for k, v in m["baseline"].items()}
     if not any(left.values()) and path.exists():
         path.rename(path.with_name(path.stem + ".torn-down.json"))
-    return {"deleted": deleted, "left": left, "untagged_unchanged": unchanged}
+    return {"deleted": deleted, "refused": refused, "left": left, "untagged_unchanged": unchanged}
+
+
+def _list_if_table(admin: SNClient, table: str, query: str) -> list[dict]:
+    """Rows of a table some instances do not have (a plugin's); none when the table is missing."""
+    try:
+        return admin.list(table, query, ["sys_id"], purpose=f"cleanup: {table}", limit=1000)
+    except SNError as e:
+        if e.status in (400, 404):
+            return []
+        raise
+
+
+def _count_in(admin: SNClient, table: str, ref: str, ids: list[str]) -> int:
+    """Rows of `table` whose `ref` is one of `ids` (residue after the parents were deleted)."""
+    n = 0
+    for i in range(0, len(ids), 100):
+        try:
+            n += admin.count(table, f"{ref}IN{','.join(ids[i:i + 100])}", purpose="cleanup: residue")
+        except SNError as e:
+            if e.status not in (400, 404):
+                raise
+    return n

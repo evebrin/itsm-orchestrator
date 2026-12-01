@@ -118,8 +118,11 @@ def cmd_teardown(a: argparse.Namespace) -> int:
 
     out = load.teardown(_admin(), a.run_id, state_api=a.state_api)
     print("deleted: " + (", ".join(f"{n} {t}" for t, n in out["deleted"].items()) or "nothing"))
+    if out["refused"]:
+        print("refused by the instance (left in place): " + ", ".join(f"{n} {t}" for t, n in out["refused"].items()))
     print(f"left: {out['left']}; records this project did not create unchanged: {out['untagged_unchanged']}")
-    ok = not any(out["left"].values()) and (out["untagged_unchanged"] is None or all(out["untagged_unchanged"].values()))
+    ok = (not any(out["left"].values()) and not out["refused"]          # a refused row is orphaned, not gone
+          and (out["untagged_unchanged"] is None or all(out["untagged_unchanged"].values())))
     print("RESULT: " + ("TEARDOWN OK" if ok else "TEARDOWN INCOMPLETE"))
     return 0 if ok else 1
 

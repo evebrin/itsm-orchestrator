@@ -9,6 +9,7 @@ from itsm.platform.audit import Audit
 from itsm.platform.sn import SNClient
 from itsm.probes import APPROVER_GROUPS, ROLES
 from tests.unit.fake_instance import FakeInstance
+from tests.unit.fakes import FakeResp
 
 PDI = "https://dev000001.service-now.com"
 RUN = "20261119-1530"
@@ -133,3 +134,71 @@ def test_seed_dry_run_sends_no_request(monkeypatch, capsys):
     monkeypatch.setattr(requests.Session, "request", boom)
     assert cli.main(["seed", "--run-id", RUN, "--dry-run"]) == 0
     assert "no request was sent" in capsys.readouterr().out
+
+
+class Platform(FakeInstance):
+    """As the shared PDI: a task's affected-CI rows go with the task and refuse a direct delete; an article's assist
+    scan rows only lose their reference when it goes, and `refuse_scan` makes deleting them refused too."""
+    refuse_scan = False
+
+    def request(self, method, url, params=None, json=None, timeout=None):
+        parts = url.split("/api/now/table/")[-1].split("?")[0].split("/")
+        if method == "DELETE" and (parts[0] == "task_ci" or (parts[0] == "kb_assist_scan_result" and self.refuse_scan)):
+            self.calls.append((method, url, params, json, None))
+            return FakeResp(403, {"error": "ACL"})
+        out = super().request(method, url, params, json, timeout)
+        if method == "DELETE" and parts[0] in ("change_request", "problem"):
+            self.tables["task_ci"] = [r for r in self.tables.get("task_ci", []) if r["task"] != parts[1]]
+        if method == "DELETE" and parts[0] == "kb_knowledge":
+            for r in self.tables.get("kb_assist_scan_result", []):
+                if r["knowledge_article"] == parts[1]:
+                    r["knowledge_article"] = ""
+        return out
+
+
+def live_case_records(inst, tag):
+    """What a live case leaves: a change with approvals and an affected CI, a problem with one, an article with scans."""
+    case = f"{tag}-P01"
+    inst.tables.update({
+        "change_request": [{"sys_id": "chg1", "correlation_id": case}],
+        "sysapproval_approver": [{"sys_id": f"ap{i}", "sysapproval": "chg1"} for i in range(3)],
+        "problem": [{"sys_id": "prb1", "correlation_id": case}],
+        "task_ci": [{"sys_id": "tc1", "task": "chg1"}, {"sys_id": "tc2", "task": "prb1"}, {"sys_id": "tc3", "task": "other"}],
+        "kb_knowledge": inst.tables["kb_knowledge"] + [{"sys_id": "kb9", "short_description": f"[{case}] Known error: x"}],
+        "kb_assist_scan_result": [{"sys_id": "s1", "knowledge_article": "kb9"}, {"sys_id": "s2", "knowledge_article": "kb9"},
+                                  {"sys_id": "s3", "knowledge_article": "kb1"}]})
+
+
+@pytest.mark.parametrize("refuse_scan", [False, True])
+def test_teardown_of_a_live_case_leaves_no_residue(tmp_path, refuse_scan):
+    inst = Platform(larkspur_instance().tables)
+    inst.refuse_scan = refuse_scan
+    admin = admin_for(inst, tmp_path)
+    load.seed(admin, RUN, env_path=tmp_path / ".env", var=tmp_path / "var")
+    live_case_records(inst, f"SYN-E2E-{RUN}")
+    out = load.teardown(admin, RUN, var=tmp_path / "var")
+    assert not [c for c in inst.calls if c[0] == "DELETE" and "/task_ci/" in c[1]]    # never deleted directly
+    assert [r["sys_id"] for r in inst.tables["task_ci"]] == ["tc3"] and out["left"]["task_ci"] == 0
+    assert out["left"]["sysapproval_approver"] == 0 and out["left"]["kb_knowledge"] == 0
+    assert [r["sys_id"] for r in inst.tables["kb_knowledge"]] == ["kb1"]               # someone else's article stays
+    if refuse_scan:     # reported, not fatal: the rest is still removed
+        assert out["refused"] == {"kb_assist_scan_result": 2} and out["left"]["kb_assist_scan_result"] == 0
+        assert [r["knowledge_article"] for r in inst.tables["kb_assist_scan_result"]] == ["", "", "kb1"]
+        assert out["left"]["sys_user"] == 0 and out["left"]["incident"] == 0
+    else:
+        assert out["refused"] == {} and out["deleted"]["kb_assist_scan_result"] == 2
+        assert [r["sys_id"] for r in inst.tables["kb_assist_scan_result"]] == ["s3"]
+        assert not any(out["left"].values())
+
+
+@pytest.mark.parametrize("refused,code", [({}, 0), ({"kb_assist_scan_result": 2}, 1)])
+def test_a_refused_delete_makes_the_teardown_incomplete(monkeypatch, capsys, refused, code):
+    import argparse
+
+    from itsm import __main__ as cli
+
+    monkeypatch.setattr(cli, "_admin", lambda: None)
+    monkeypatch.setattr(load, "teardown", lambda admin, run_id, state_api=False: {
+        "deleted": {}, "refused": refused, "left": {"incident": 0}, "untagged_unchanged": None})
+    assert cli.cmd_teardown(argparse.Namespace(run_id=RUN, state_api=False)) == code
+    assert ("TEARDOWN OK" if code == 0 else "TEARDOWN INCOMPLETE") in capsys.readouterr().out
