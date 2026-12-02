@@ -49,7 +49,7 @@ class Ctx:
     policy: Policy
     clock: Clock
     catalog: list[dict]
-    clients: dict[str, SNClient]          # incident, problem, admin (all dry-run in phase 3)
+    clients: dict[str, SNClient]          # service, incident, problem (all dry-run in phase 3)
     view: pm.View
     world: tuple[list[dict], dict]
     llm: bool

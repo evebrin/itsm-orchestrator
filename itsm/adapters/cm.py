@@ -35,8 +35,10 @@ def cm_settings(s: settings.Settings, agent_user: str, agent_password: str) -> C
     """The change repository's Settings, built directly (its own .env is never read). `xai_*` carry whichever
     model and key the orchestrator chose; `use_llm` decides which client reads them."""
     _, model, key = llm_choice(s)
-    return CmSettings(sn_instance_url=s.instance, sn_admin_user=s.get("SN_ADMIN_USER"),
-                      sn_admin_password=s.get("SN_ADMIN_PASSWORD"), sn_agent_user=agent_user,
+    # the change graph never uses the admin pair (only the change repository's seed, teardown and doctor do), so a
+    # run needs no admin login: absent values are passed as empty
+    return CmSettings(sn_instance_url=s.instance, sn_admin_user=s.values.get("SN_ADMIN_USER", ""),
+                      sn_admin_password=s.values.get("SN_ADMIN_PASSWORD", ""), sn_agent_user=agent_user,
                       sn_agent_password=agent_password, xai_api_key=key, xai_model=model)
 
 

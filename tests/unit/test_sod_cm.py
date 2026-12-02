@@ -27,6 +27,13 @@ TAG = "SYN-E2E-20261120-0256"
     ("approver", "PATCH", "/api/now/table/sysapproval_approver/a1", True),
     ("approver", "PATCH", "/api/now/table/change_request/c1", False),
     ("approver", "POST", "/api/x_pm/pm_state/move", False),
+    ("service", "POST", "/api/now/table/incident", True),              # the simulator's stream incidents
+    ("service", "PATCH", "/api/now/table/incident/i1", True),          # the parent link on closed incidents
+    ("service", "POST", "/api/now/table/problem", False),
+    ("service", "POST", "/api/now/table/sys_user", False),
+    ("service", "POST", "/api/now/table/change_request", False),
+    ("service", "PATCH", "/api/now/table/sysapproval_approver/a1", False),
+    ("service", "POST", "/api/x_pm/pm_state/move", False),
 ])
 def test_duty_table(duty, method, path, ok):
     assert sod.allowed(duty, method, path) is ok
@@ -89,3 +96,9 @@ def test_use_llm_keeps_xai_and_refuses_other_providers(tmp_path):
     with pytest.raises(settings.SettingsError, match="cannot use"):
         with cm.use_llm(env(LLM_PROVIDER="gemini", LLM_MODEL="g", LLM_API_KEY="k")):
             pass
+
+
+def test_the_change_settings_need_no_admin_login():
+    s = settings.Settings(PDI, {"LLM_API_KEY": "k", "LLM_MODEL": "claude-x"})      # no SN_ADMIN_* at all
+    built = cm.cm_settings(s, "syn.svc.e2e_change", "pw2")
+    assert built.sn_admin_user == "" and built.sn_agent_user == "syn.svc.e2e_change"

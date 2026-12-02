@@ -31,8 +31,9 @@ from itsm.probes import APPROVER_GROUPS, ROLES
 
 RUN_ID = re.compile(r"^\d{8}-\d{4}$")
 USER_PREFIX = "syn.svc.e2e_"
-DUTIES = ("incident", "problem", "change", "approver")
+DUTIES = ("incident", "problem", "change", "approver", "service")
 ENV_KEYS = {d: (f"SN_{d.upper()}_USER", f"SN_{d.upper()}_PASSWORD") for d in DUTIES}
+ENV_KEYS["service"] = ("SN_USER", "SN_PASSWORD")   # the runtime service account (itsm run), not an agent
 CLOSE_LABELS = {"planted": "Workaround provided", "other": "Solution provided"}  # P12 read these labels
 CHANGE_CHILDREN = (("sysapproval_approver", "sysapproval"), ("sysapproval_group", "parent"),
                    ("change_task", "change_request"), ("task_cmdb_ci_service", "task"),

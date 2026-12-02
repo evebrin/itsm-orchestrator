@@ -43,7 +43,7 @@ def _llm_env(s: settings.Settings) -> None:
 
 
 def dry_run(run_id: str, case_key: str, var: Path = ROOT / "var") -> dict:
-    s = settings.load(required=("SN_INSTANCE_URL", "SN_ADMIN_USER", "SN_ADMIN_PASSWORD", "SN_PROBLEM_USER",
+    s = settings.load(required=("SN_INSTANCE_URL", "SN_USER", "SN_PASSWORD", "SN_PROBLEM_USER",
                                 "SN_PROBLEM_PASSWORD", "SN_INCIDENT_USER", "SN_INCIDENT_PASSWORD"))
     m = json.loads(load.manifest_path(run_id, var).read_text())
     tag = m["tag"]
@@ -54,12 +54,12 @@ def dry_run(run_id: str, case_key: str, var: Path = ROOT / "var") -> dict:
         return SNClient(s.instance, s.get(f"{user_key}_USER"), s.get(f"{user_key}_PASSWORD"), identity=identity,
                         audit=audit, secrets=s.secrets(), dry_run=shared, duty=duty)
 
-    # admin: metadata reads and the simulator's stream incidents only; every agent identity is held to its duty
-    clients = {"admin": client("SN_ADMIN", "admin", None),
+    # service (SN_USER): metadata reads and the simulator's stream incidents; every identity is held to its duty
+    clients = {"service": client("SN", s.get("SN_USER"), "service"),
                "problem": client("SN_PROBLEM", s.get("SN_PROBLEM_USER"), "problem"),
                "incident": client("SN_INCIDENT", s.get("SN_INCIDENT_USER"), "incident")}
     _llm_env(s)
-    inst = pm.instance_file(clients["admin"], var / "pm_instance.json")
+    inst = pm.instance_file(clients["service"], var / "pm_instance.json")
     with pm.use(inst, var / "pm-runs"):
         import detection_agent
         import llm
@@ -97,7 +97,7 @@ def _ticks(tctx: Ctx, m: dict, case_key: str, var: Path) -> dict:
     approvals = var / f"incident_approvals_dryrun_{m['run_id']}.jsonl"
     approvals.unlink(missing_ok=True)
     history = [r for r in world_plan(m["seed"])["incidents"] if r["phase"] == "history"]
-    w = tick.world(tctx.clients["admin"], m, history)
+    w = tick.world(tctx.clients["service"], m, history)
     graph = tick.build(tctx, w, approvals)
     gt = m["ground_truth"]
     target = None if case_key == "decoy" else gt["clusters"][case_key.removeprefix("planted-")]["stream"][0]

@@ -56,20 +56,22 @@ def test_seed_check_and_teardown_leave_nothing_and_touch_nothing_else(tmp_path, 
     assert all(ok for _, ok, _ in load.check(admin, RUN, var=tmp_path / "var"))
 
     users = inst.rows("sys_user", "user_nameSTARTSWITHsyn.svc.e2e_")
-    assert sorted(u["user_name"] for u in users) == [f"syn.svc.e2e_{d}" for d in ("approver", "change", "incident", "problem")]
+    duties = ("approver", "change", "incident", "problem", "service")
+    assert sorted(u["user_name"] for u in users) == [f"syn.svc.e2e_{d}" for d in duties]
     assert all(u["web_service_access_only"] == "true" for u in users)
     approver = next(u for u in users if u["user_name"].endswith("approver"))
     assert len(inst.rows("sys_user_grmember", f"user={approver['sys_id']}")) >= len(APPROVER_GROUPS)
 
     saved = dotenv_values(env)
     assert saved["SN_ADMIN_PASSWORD"] == "pw" and saved["SN_APPROVER_USER"] == "syn.svc.e2e_approver"
+    assert saved["SN_USER"] == "syn.svc.e2e_service" and saved["SN_PASSWORD"]          # the runtime service account
     assert saved["SN_APPROVER_PASSWORD"] and saved["SN_APPROVER_PASSWORD"] not in capsys.readouterr().out
     assert saved["SN_APPROVER_PASSWORD"] not in (tmp_path / "a.jsonl").read_text()
     assert saved["SN_APPROVER_PASSWORD"] not in (tmp_path / "var" / f"seed_{RUN}.json").read_text()
 
     out = load.teardown(admin, RUN, var=tmp_path / "var")
     assert not any(out["left"].values()) and all(out["untagged_unchanged"].values())
-    assert out["deleted"]["incident"] == len(history) and out["deleted"]["sys_user"] == 4
+    assert out["deleted"]["incident"] == len(history) and out["deleted"]["sys_user"] == 5
     assert [r["sys_id"] for r in inst.tables["incident"]] == ["other1", "other2"]   # look-alike tag untouched
     assert not inst.rows("sys_user_has_role") and not inst.rows("sys_user_grmember")
     assert (tmp_path / "var" / f"seed_{RUN}.torn-down.json").exists()
@@ -95,7 +97,7 @@ def test_add_identity_to_a_run_seeded_without_it(tmp_path):
     inst.tables["sys_ws_definition"] = [{"sys_id": "ws1", "name": load.STATE_API}, {"sys_id": "ws2", "name": "Someone's API"}]
     inst.tables["sys_ws_operation"] = [{"sys_id": "op1", "web_service_definition.name": load.STATE_API}]
     out = load.teardown(admin, RUN, var=var, state_api=True)
-    assert out["deleted"]["sys_user"] == 4 and out["deleted"]["sys_ws_definition"] == 1 and out["left"]["sys_ws_definition"] == 0
+    assert out["deleted"]["sys_user"] == 5 and out["deleted"]["sys_ws_definition"] == 1 and out["left"]["sys_ws_definition"] == 0
     assert [r["sys_id"] for r in inst.tables["sys_ws_definition"]] == ["ws2"] and not inst.tables["sys_ws_operation"]
 
 

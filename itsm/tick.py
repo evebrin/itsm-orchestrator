@@ -62,13 +62,13 @@ class World:
         return next((k for k, i in self.emitted.items() if i == sys_id), sys_id)
 
 
-def world(admin, manifest: dict, history: list[dict]) -> World:
+def world(svc, manifest: dict, history: list[dict]) -> World:
     stream = sorted(manifest["stream"], key=lambda r: (r["opened_at"], r["key"]))
-    refs = {"cmdb_ci": load._ids(admin, "cmdb_ci", "name", {r["cmdb_ci"] for r in stream}, "metadata: stream CIs"),
-            "service": load._ids(admin, "cmdb_ci_service", "name", {r["service"] for r in stream}, "metadata: services"),
-            "caller": load._ids(admin, "sys_user", "user_name", {r["caller"] for r in stream}, "metadata: callers")}
-    codes = {k: load._choice(admin, "incident", "close_code", v) for k, v in load.CLOSE_LABELS.items()}
-    return World(manifest["seed"], stream, history, refs, codes, load._choice(admin, "incident", "state", "New"))
+    refs = {"cmdb_ci": load._ids(svc, "cmdb_ci", "name", {r["cmdb_ci"] for r in stream}, "metadata: stream CIs"),
+            "service": load._ids(svc, "cmdb_ci_service", "name", {r["service"] for r in stream}, "metadata: services"),
+            "caller": load._ids(svc, "sys_user", "user_name", {r["caller"] for r in stream}, "metadata: callers")}
+    codes = {k: load._choice(svc, "incident", "close_code", v) for k, v in load.CLOSE_LABELS.items()}
+    return World(manifest["seed"], stream, history, refs, codes, load._choice(svc, "incident", "state", "New"))
 
 
 def emit(ctx: Ctx, w: World, now: datetime) -> list[str]:
@@ -81,7 +81,7 @@ def emit(ctx: Ctx, w: World, now: datetime) -> list[str]:
         if r["cluster"] in w.fixed and when >= w.fixed[r["cluster"]]:   # the fix removed the cause
             w.emitted[r["key"]] = ""
             continue
-        _, row = ctx.clients["admin"].create("incident", {
+        _, row = ctx.clients["service"].create("incident", {
             "correlation_id": ctx.tag, "short_description": r["short_description"],
             "description": f"{r['short_description']}. Reported by user. (synthetic, {ctx.tag})",
             "category": r["category"], "impact": r["impact"], "urgency": r["urgency"], "state": w.new_state,

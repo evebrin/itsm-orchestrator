@@ -9,9 +9,10 @@ The same stages as the dry run (`itsm.case`, `itsm.tick`), with every write sent
 - the change repository's graph runs unchanged as its own checkpointed thread (`itsm.adapters.cm.session`),
   thread id = case id; its authorization and go/no-go interrupts are answered by the approver agent (rule A1,
   approving only its own `sysapproval_approver` rows) and the go/no-go agent (rule G1);
-- every identity's client is held to its duty (`itsm.platform.sod`); admin only reads metadata, raises the
-  simulator's stream incidents and links closed incidents to the problem (the PDI drops that write from itil,
-  as pm-agent found); every link is counted back before the analysis reads them.
+- every identity's client is held to its duty (`itsm.platform.sod`); the service account (`SN_USER`, never the
+  PDI's admin login) only reads metadata, raises the simulator's stream incidents and links closed incidents to the
+  problem (the PDI drops that write from itil, as pm-agent found); every link is counted back before the analysis
+  reads them.
 
 Fail closed: any error stops the run where it is; every record it made carries the run tag or the case id, so
 `itsm teardown` removes it. A case that already has a problem is refused (no second run of the same case), except
@@ -125,12 +126,12 @@ def build(lv: Live, checkpointer):
                                                 "short_description"], purpose="stage 5: read back")
         import config as pm_config
 
-        # closed incidents only accept the parent link from admin on this PDI (pm-agent detection_agent); a write
+        # closed incidents only accept the parent link from an admin-role account (pm-agent detection_agent); a write
         # the instance drops still answers 200, so the links are counted before anything reads them
         closed = {pm_config.choice_value("incident.state", "Closed"), pm_config.choice_value("incident.state", "Canceled")}
         ids = [i["sys_id"] for i in c["incidents"]]
         for i in c["incidents"]:
-            who, why = (ctx.clients["admin"], "closed incident: admin") if i["state"] in closed else (prob, "problem")
+            who, why = (ctx.clients["service"], "closed incident: service") if i["state"] in closed else (prob, "problem")
             who.update("incident", i["sys_id"], {"parent": p["sys_id"]},
                        purpose=f"stage 5: link incident to the problem ({why})")
         linked = prob.count("incident", f"parent={p['sys_id']}", purpose="stage 5: links held")
@@ -456,7 +457,7 @@ def resume_held(graph, config: dict, clock: Clock, tick_until) -> None:
 
 
 def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False) -> dict:
-    s = settings.load(required=("SN_INSTANCE_URL", "SN_ADMIN_USER", "SN_ADMIN_PASSWORD", "SN_INCIDENT_USER",
+    s = settings.load(required=("SN_INSTANCE_URL", "SN_USER", "SN_PASSWORD", "SN_INCIDENT_USER",
                                 "SN_INCIDENT_PASSWORD", "SN_PROBLEM_USER", "SN_PROBLEM_PASSWORD", "SN_CHANGE_USER",
                                 "SN_CHANGE_PASSWORD", "SN_APPROVER_USER", "SN_APPROVER_PASSWORD"))
     m = json.loads(load.manifest_path(run_id, var).read_text())
@@ -469,23 +470,23 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False) -> d
         return SNClient(s.instance, s.get(f"{key}_USER"), s.get(f"{key}_PASSWORD"), identity=s.get(f"{key}_USER"),
                         audit=audit, secrets=s.secrets(), duty=duty)
 
-    clients = {"admin": client("SN_ADMIN", None), "incident": client("SN_INCIDENT", "incident"),
+    clients = {"service": client("SN", "service"), "incident": client("SN_INCIDENT", "incident"),
                "problem": client("SN_PROBLEM", "problem"), "approver": client("SN_APPROVER", "approver")}
-    problems = clients["admin"].count("problem", f"correlation_id={case_id}", purpose="metadata: case not run before")
+    problems = clients["service"].count("problem", f"correlation_id={case_id}", purpose="metadata: case not run before")
     if problems and not resume:
         raise RuntimeError(f"{case_id} already has a problem: tear the run down before running the case again")
     if resume:
         if problems != 1:
             raise RuntimeError(f"--resume needs the case's one problem; the instance has {problems}")
         seeded = m["history_count"]
-        have = clients["admin"].count("incident", f"correlation_id={tag}", purpose="metadata: no stream incident yet")
+        have = clients["service"].count("incident", f"correlation_id={tag}", purpose="metadata: no stream incident yet")
         if have != seeded:
             raise RuntimeError(f"--resume: {have} run incidents, {seeded} seeded: stream incidents were raised before "
                                "the hold and would be raised again")
     from itsm.run import _llm_env
 
     _llm_env(s)
-    inst = pm.instance_file(clients["admin"], var / "pm_instance.json")
+    inst = pm.instance_file(clients["service"], var / "pm_instance.json")
     with pm.use(inst, var / "pm-runs"):
         import detection_agent
         import llm
@@ -502,7 +503,7 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False) -> d
         plan = world_plan(m["seed"])
         ctx = Ctx(tag=tag, policy=policy.load(), clock=clock, catalog=plan["catalog"], clients=clients, view=view,
                   world=world, llm=llm.available())
-        w = tick.world(clients["admin"], m, [r for r in plan["incidents"] if r["phase"] == "history"])
+        w = tick.world(clients["service"], m, [r for r in plan["incidents"] if r["phase"] == "history"])
         ticks = tick.build(ctx, w, var / f"incident_approvals_live_{run_id}.jsonl")
         tstate: dict = {"open": {}, "decisions": [], "watermark": ""}
         approver_id = m["identities"]["approver"]["sys_id"]
@@ -545,7 +546,7 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False) -> d
            "clock": clock.sn(), "incident_ticks": {"emitted": len([k for k, v in w.emitted.items() if v]),
                                                    "still_open": len(tstate["open"])},
            "writes": len(writes), "refused": [r for r in audit.rows if r["node"] == "sod"],
-           "sod": sod.check(clients["admin"], tag)}
+           "sod": sod.check(clients["service"], tag)}
     (var / f"live_{run_id}_{case_key}.json").write_text(json.dumps(out, indent=1, default=str))
     return out
 

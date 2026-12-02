@@ -29,8 +29,8 @@ def setup(tmp_path, groups=("SYN Service Desk",), problems=()):
     audit = Audit(tmp_path / "a.jsonl")
     shared = DryRun()
     clients = {k: SNClient(PDI, k, "pw", identity=f"syn.svc.e2e_{k}", audit=audit, session=inst, dry_run=shared,
-                        duty=None if k == "admin" else k)
-               for k in ("admin", "problem", "incident")}
+                        duty=k)
+               for k in ("service", "problem", "incident")}
     ctx = Ctx(tag=TAG, policy=policy.load(), clock=Clock(T0), catalog=[], clients=clients, view=None, world=([], {}),
               llm=False)
     history = [{"category": "database", "assignment_group": "SYN Service Desk"}] * 3

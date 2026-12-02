@@ -173,7 +173,7 @@ def _admin():
     from itsm.platform.sn import SNClient
 
     s = settings.load(required=("SN_INSTANCE_URL", "SN_ADMIN_USER", "SN_ADMIN_PASSWORD"))
-    return SNClient(s.instance, s.get("SN_ADMIN_USER"), s.get("SN_ADMIN_PASSWORD"), identity="admin",
+    return SNClient(s.instance, s.get("SN_ADMIN_USER"), s.get("SN_ADMIN_PASSWORD"), identity=s.get("SN_ADMIN_USER"),
                     audit=Audit(run_id="seed"), secrets=s.secrets())
 
 

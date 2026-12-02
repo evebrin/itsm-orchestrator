@@ -15,8 +15,8 @@ def run_with(tmp_path, routes):
     return ProbeRun(s, Audit(tmp_path / "a.jsonl"), session_factory=lambda: session, sleep=lambda s: None), session
 
 
-def test_catalog_has_p0_to_p15_once_with_plans():
-    assert [p.id for p in PROBES] == [f"P{i}" for i in range(0, 16)]
+def test_catalog_has_p0_to_p16_once_with_plans():
+    assert [p.id for p in PROBES] == [f"P{i}" for i in range(0, 17)]
     assert sorted(ORDER, key=lambda i: int(i[1:])) == [p.id for p in PROBES]
     assert ORDER[0] == "P0" and ORDER[-1] == "P10"
     assert all(p.plan and p.kind in ("read", "temp") and callable(p.fn) for p in PROBES)
@@ -83,3 +83,33 @@ def test_without_the_seed_p0_fails_and_every_other_probe_is_skipped(tmp_path):
     assert [r.status for r in results] == ["FAIL", "INCONCLUSIVE", "INCONCLUSIVE"]
     assert "seed 42" in results[0].detail and all("skipped" in r.detail for r in results[1:])
     assert not errors and all(c[0] == "GET" for c in session.calls)  # nothing created, nothing to clean up
+
+
+def p16_routes(keeps_link, state="7"):
+    """A closed probe incident; the instance keeps or silently drops the service account's parent link."""
+    stored = {}
+
+    def patch(params, json):
+        if keeps_link:
+            stored.update(json or {})
+        return FakeResp(200, {"sys_id": "inc"})
+    return {("GET", "/api/now/table/sys_choice"): FakeResp(200, [{"value": "Solution provided", "label": "Solution provided"}]),
+            ("GET", "/api/now/table/sys_user_role"): FakeResp(200, [{"sys_id": "role1"}]),
+            ("PATCH", "/api/now/table/incident/"): patch,
+            ("GET", "/api/now/table/incident"): lambda params, json: FakeResp(200, [{"state": state, **stored}])}
+
+
+def test_p16_tries_the_problem_identity_then_the_service_account(tmp_path):
+    for keeps, status, who in ((True, "PASS", ["syn.probe.e2e_problem"]),
+                               (False, "FALLBACK", ["syn.probe.e2e_problem", "syn.probe.e2e_service"])):
+        run, session = run_with(tmp_path, p16_routes(keeps))
+        results, errors, _ = run_probes(["P16"], run)
+        patch = [c for c in session.calls if c[0] == "PATCH"]
+        assert results[0].status == status and not errors
+        assert [c[4] for c in patch] == who and all("parent" in c[3] for c in patch)   # never admin
+
+
+def test_p16_is_inconclusive_when_the_probe_incident_is_not_closed(tmp_path):
+    run, session = run_with(tmp_path, p16_routes(True, state="6"))
+    results, _, _ = run_probes(["P16"], run)
+    assert results[0].status == "INCONCLUSIVE" and not [c for c in session.calls if c[0] == "PATCH"]

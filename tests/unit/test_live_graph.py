@@ -36,7 +36,7 @@ NOTES = ["df -h on syn-ful-db-prd-01 shows /data at 96% used; /data/db_log is 41
 class Instance(FakeInstance):
     """FakeInstance plus pm-agent's state API (move one state along the model, publish an article), and the PDI's
     silent drop: a write to a closed incident from anyone but `linkers` answers 200 and changes nothing."""
-    linkers = ("admin",)
+    linkers = ("service",)   # the runtime service account holds the admin-role grant
 
     def request(self, method, url, params=None, json=None, timeout=None):
         path = urlparse(url).path
@@ -153,13 +153,13 @@ def setup(tmp_path, monkeypatch, tier="low"):
                      "kb_knowledge_base": [{"sys_id": "kb1", "title": "Known Error", "active": "true"}],
                      "sys_user_group": [{"sys_id": "g9", "name": "SYN Service Desk"}]})
     audit = Audit(tmp_path / "a.jsonl")
-    duties = {"admin": None, "incident": "incident", "problem": "problem", "approver": "approver"}
+    duties = {"service": "service", "incident": "incident", "problem": "problem", "approver": "approver"}
     clients = {k: SNClient(PDI, k, "pw", identity=f"syn.svc.e2e_{k}", audit=audit, session=As(inst), duty=d)
                for k, d in duties.items()}
     return inst, clients, incs, audit
 
 
-def run_live(tmp_path, monkeypatch, tier="low", linkers=("admin",), deaf=False, then_resume=False):
+def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False, then_resume=False):
     inst, clients, incs, audit = setup(tmp_path, monkeypatch)
     inst.linkers = linkers
     with pm.use(choices(tmp_path), tmp_path / "runs"):

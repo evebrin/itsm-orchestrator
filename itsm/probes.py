@@ -33,6 +33,10 @@ ROLES = {  # END_TO_END_ITSM.md §5.2, one identity per duty
     "problem": ["itil", "problem_coordinator"],
     "change": ["sn_change_write", "audit_viewer", "sn_incident_write"],  # mirrors syn.svc.change_agents
     "approver": ["approver_user"],
+    # runtime service account (SN_USER). P16 on the project's PDI, 2026-12-01: a Closed incident refuses the parent link from
+    # itil (403) and silently drops it from the problem identity (itil + problem_coordinator), so admin is added as
+    # agreed; the orchestrator holds the account to incident writes in code (sod "service" duty)
+    "service": ["itil", "admin"],
 }
 APPROVER_GROUPS = ["Change Management", "CAB Approval"]  # DISCOVERY item 5
 CHANGE_STATES = {"new": "-5", "assess": "-4", "authorize": "-3", "scheduled": "-2"}  # DISCOVERY item 3
@@ -429,6 +433,28 @@ def p13(run: ProbeRun) -> Result:
                   "they resolve, or keep pm-agent's admin exception (recorded)", facts)
 
 
+def p16(run: ProbeRun) -> Result:
+    codes = choices(run, "incident", "close_code")
+    if not codes:
+        return Result("P16", "INCONCLUSIVE", "no close code to close the probe incident with", {})
+    prb = run.problem("P16 problem")
+    inc = run.incident("P16 closed incident", state="7", close_code=codes[0]["value"], close_notes="probe")
+    state = value(run.admin.get("incident", inc, ["state"], purpose="P16 read back state").get("state"))
+    if state != "7":
+        return Result("P16", "INCONCLUSIVE", f"the probe incident did not stay Closed (state {state})", {"state": state})
+    facts = {}
+    for duty in ("problem", "service"):   # the problem identity owns the link; the service account is the fallback
+        status, _ = run.identity(duty).update("incident", inc, {"parent": prb}, purpose=f"P16 link a closed incident ({duty})")
+        got = value(run.admin.get("incident", inc, ["parent"], purpose="P16 read back").get("parent"))
+        facts[duty] = {"status": status, "linked": got == prb, "roles": ROLES[duty]}
+        if got == prb:
+            who = "the problem identity" if duty == "problem" else "an itil-only service account"
+            return Result("P16", "PASS", f"{who} can link a Closed incident: no admin role needed", facts)
+    return Result("P16", "FALLBACK", f"a Closed incident refused the link from the problem identity and the itil-only "
+                  f"service account (HTTP {facts['service']['status']}): the service account needs a broader role for "
+                  "that write (decided 2026-12-01: then admin)", facts)
+
+
 def p14(run: ProbeRun) -> Result:
     states = [c["value"] for c in choices(run, "kb_knowledge", "workflow_state")]
     script = run.admin.list("sys_script_include", "name=KnowledgeUIAction", ["sys_id", "script"],
@@ -499,6 +525,10 @@ PROBES = [
     Probe("P15", "run-tag prefixes do not collide", R, (),
           (f"count incident, problem, change_request for each prefix {', '.join(PREFIXES)} and '[SYN]' descriptions",),
           p15),
+    Probe("P16", "a Closed incident can be linked without admin", T, ("problem", "service"),
+          ("create a probe problem and a Closed probe incident (admin)",
+           "as the problem identity set incident.parent (problem_coordinator may write Closed incidents)",
+           "if not linked: as the itil-only service identity set incident.parent", "read back as admin"), p16),
 ]
 BY_ID = {p.id: p for p in PROBES}
 ORDER = [p.id for p in PROBES if p.kind == R and p.id != "P10"] + [p.id for p in PROBES if p.kind == T] + ["P10"]

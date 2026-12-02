@@ -11,6 +11,9 @@ normal changes, so roles alone cannot keep "problem never deploys". Two safeguar
 
 The change identity writes through the change repository's own client, so (1) does not wrap it; its refusal to
 write problems is the instance's (P8 PASS). Probes build clients without a duty on purpose: they test the roles.
+
+The `service` duty is the runtime account (`SN_USER`, 2026-12-01: REST as the PDI's `admin` is refused because of
+MFA): metadata reads, the simulator's stream incidents and the parent link on closed incidents, nothing else.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ DUTIES: dict[str, dict[str, frozenset[str]]] = {
     "problem": {"POST": frozenset({"problem", "kb_knowledge", "kb_template_known_error_article"}),
                 "PATCH": frozenset({"problem", "incident", "kb_knowledge", "kb_template_known_error_article"})},
     "approver": {"PATCH": frozenset({"sysapproval_approver"})},
+    "service": {"POST": frozenset({"incident"}), "PATCH": frozenset({"incident"})},
 }
 CHANGE_TABLES = ("change_request",)
 CHANGE_USER = "syn.svc.e2e_change"  # the orchestrator's change identity (seed), roles of syn.svc.change_agents
@@ -53,7 +57,8 @@ def allowed(duty: str, method: str, path: str) -> bool:
 def check(admin, tag: str) -> list[dict]:
     """Findings: every change of the run created by someone other than the change identity.
 
-    Read-only, as admin (setup and audit only, never an agent at runtime). An empty list is a pass."""
+    Read-only: as the runtime service account after a run, or as the setup account from `itsm sod-check`. An
+    empty list is a pass."""
     from itsm.data.load import run_queries
 
     findings = []
