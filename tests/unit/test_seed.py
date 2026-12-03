@@ -18,7 +18,7 @@ RUN = "20261119-1530"
 def larkspur_instance(drop_ci=None):
     p = plan()
     cis = sorted({r["cmdb_ci"] for r in p["incidents"] if r["cmdb_ci"]} - {drop_ci})
-    groups = sorted({r["assignment_group"] for r in p["incidents"]} | set(APPROVER_GROUPS))
+    groups = sorted({r["assignment_group"] for r in p["incidents"]} | set(APPROVER_GROUPS) | set(load.LARKSPUR_GROUPS))
     return FakeInstance({
         "cmdb_ci": [{"sys_id": f"ci{i}", "name": n} for i, n in enumerate(cis)],
         "cmdb_ci_service": [{"sys_id": f"svc{i}", "name": n}
@@ -145,12 +145,16 @@ class Platform(FakeInstance):
 
     def request(self, method, url, params=None, json=None, timeout=None):
         parts = url.split("/api/now/table/")[-1].split("?")[0].split("/")
-        if method == "DELETE" and (parts[0] == "task_ci" or (parts[0] == "kb_assist_scan_result" and self.refuse_scan)):
+        if method == "DELETE" and (parts[0] in ("task_ci", "chg_policy_applied")
+                                   or (parts[0] == "kb_assist_scan_result" and self.refuse_scan)):
             self.calls.append((method, url, params, json, None))
             return FakeResp(403, {"error": "ACL"})
         out = super().request(method, url, params, json, timeout)
         if method == "DELETE" and parts[0] in ("change_request", "problem"):
             self.tables["task_ci"] = [r for r in self.tables.get("task_ci", []) if r["task"] != parts[1]]
+            for r in self.tables.get("chg_policy_applied", []):     # platform history: the reference is cleared
+                if r["change_request"] == parts[1]:
+                    r["change_request"] = ""
         if method == "DELETE" and parts[0] == "kb_knowledge":
             for r in self.tables.get("kb_assist_scan_result", []):
                 if r["knowledge_article"] == parts[1]:
@@ -164,6 +168,7 @@ def live_case_records(inst, tag):
     inst.tables.update({
         "change_request": [{"sys_id": "chg1", "correlation_id": case}],
         "sysapproval_approver": [{"sys_id": f"ap{i}", "sysapproval": "chg1"} for i in range(3)],
+        "chg_policy_applied": [{"sys_id": "pa1", "change_request": "chg1"}, {"sys_id": "pa2", "change_request": "chg1"}],
         "problem": [{"sys_id": "prb1", "correlation_id": case}],
         "task_ci": [{"sys_id": "tc1", "task": "chg1"}, {"sys_id": "tc2", "task": "prb1"}, {"sys_id": "tc3", "task": "other"}],
         "kb_knowledge": inst.tables["kb_knowledge"] + [{"sys_id": "kb9", "short_description": f"[{case}] Known error: x"}],
@@ -179,7 +184,9 @@ def test_teardown_of_a_live_case_leaves_no_residue(tmp_path, refuse_scan):
     load.seed(admin, RUN, env_path=tmp_path / ".env", var=tmp_path / "var")
     live_case_records(inst, f"SYN-E2E-{RUN}")
     out = load.teardown(admin, RUN, var=tmp_path / "var")
-    assert not [c for c in inst.calls if c[0] == "DELETE" and "/task_ci/" in c[1]]    # never deleted directly
+    assert not [c for c in inst.calls if c[0] == "DELETE" and ("/task_ci/" in c[1] or "/chg_policy_applied/" in c[1])]
+    assert out["platform_history"] == {"chg_policy_applied": 2}                        # reported, kept, not residue
+    assert [r["change_request"] for r in inst.tables["chg_policy_applied"]] == ["", ""]
     assert [r["sys_id"] for r in inst.tables["task_ci"]] == ["tc3"] and out["left"]["task_ci"] == 0
     assert out["left"]["sysapproval_approver"] == 0 and out["left"]["kb_knowledge"] == 0
     assert [r["sys_id"] for r in inst.tables["kb_knowledge"]] == ["kb1"]               # someone else's article stays

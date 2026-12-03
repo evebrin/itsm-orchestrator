@@ -14,7 +14,7 @@ from pathlib import Path
 
 from itsm import tick
 from itsm.adapters import pm
-from itsm.case import Ctx, build
+from itsm.case import Ctx, build, case_id_for
 from itsm.data import load
 from itsm.data.generate import plan as world_plan
 from itsm.platform import policy, settings
@@ -78,7 +78,7 @@ def dry_run(run_id: str, case_key: str, var: Path = ROOT / "var") -> dict:
         ctx = Ctx(tag=tag, policy=policy.load(), clock=Clock(parse_sn(m["anchor"][:19].replace("T", " "))),
                   catalog=world_plan()["catalog"], clients=clients, view=view, world=world, llm=llm.available())
         tick_out = _ticks(dataclasses.replace(ctx, clock=Clock(ctx.clock.now)), m, case_key, var)
-        case_id = f"{tag}-P01"
+        case_id = case_id_for(tag, case_key)
         final = build(ctx).invoke({"schema": "case/v1", "case_id": case_id, "run_id": run_id, "candidate": cand,
                                    "decisions": [], "terminal": None})
     sent = [r for r in audit.rows if r["node"] == "sn" and not r["action"].startswith("GET") and r["result"] != "planned"]

@@ -25,6 +25,14 @@ from itsm.platform.clock import Clock
 from itsm.platform.policy import Policy
 from itsm.platform.sn import SNClient
 
+# one case id per problem, `<run tag>-P<nn>` (D11, ADR 0010); phase 4 runs one case per seeded run, numbered by case
+CASE_NUMBERS = {"planted-a": "P01", "planted-b": "P02", "planted-c": "P03", "planted-d": "P04", "decoy": "P05"}
+
+
+def case_id_for(tag: str, case_key: str) -> str:
+    return f"{tag}-{CASE_NUMBERS[case_key]}"
+
+
 CONFIDENCE_ORDER = ("Low", "Medium", "High")
 
 

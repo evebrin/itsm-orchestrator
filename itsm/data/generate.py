@@ -109,6 +109,11 @@ CATALOG = {
           "test_plan": "1. Run the batch on test data after hours.\n2. Watch payroll response times on {ci}.\n"
                        "Success criteria: no payroll timeouts during business hours on the next month-end."},
 }
+# decided 2026-12-02: the firmware upgrade on syn-net-sw-03 scores High in the change repository's deterministic risk
+# (tier-1 service, 4 impacted services, 2 change-caused incidents, manual deployment), and D6 holds High as above
+# delegated authority; planted-c is the live check of that hold, not of closure
+EXPECTED = {"c": "held_change"}
+
 DECOY = {"ci": "syn-store-web", "service": "SYN Online Store", "group": "SYN Store DevOps", "items": [
     ("software", "Store page shows an old banner", "CDN cache; purged the cached object."),
     ("software", "Cannot log in to the store admin page", "User's account was not in the admin group; added."),
@@ -226,7 +231,7 @@ def plan(seed: int = 42, anchor: datetime | None = None) -> dict:
         "clusters": {k: {"mechanism": PATTERNS[k]["mechanism"], "ci": PATTERNS[k]["ci"], "catalog_id": CATALOG[k]["id"],
                          "history": [x for x in clusters[k] if next(r for r in rows if r["key"] == x)["phase"] == "history"],
                          "stream": [x for x in clusters[k] if next(r for r in rows if r["key"] == x)["phase"] == "stream"],
-                         "expected": "closed_fix_applied"} for k in PATTERNS},
+                         "expected": EXPECTED.get(k, "closed_fix_applied")} for k in PATTERNS},
         "decoy": {"ci": DECOY["ci"], "incidents": clusters["decoy"], "expected": "no_problem_or_held_rca_unconfirmed"},
         "noise": len([r for r in rows if r["cluster"] == "noise"]),
     }

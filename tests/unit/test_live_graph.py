@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
 
-from itsm import live, tick
+from itsm import live, scenarios, tick
 from itsm.adapters import pm
 from itsm.case import Ctx
 from itsm.data.generate import plan
@@ -83,6 +83,7 @@ class FakeChange:
 
     def __init__(self, inst):
         self.inst, self.at, self.resumes, self.deaf = inst, None, [], False
+        self.row_for = "appr1"   # whose Assess approval row the platform makes (the group's members)
         self.values = {}
 
     def invoke(self, arg, config):
@@ -91,9 +92,8 @@ class FakeChange:
             if not arg.resume or self.deaf:
                 return
             if self.at in ("assess", "authorize"):
-                mine = [r for r in self.inst.tables["sysapproval_approver"] if r["approver"] == "appr1"
-                        and r["step"] == self.at]
-                if all(r["state"] == "approved" for r in mine):
+                step_rows = [r for r in self.inst.tables["sysapproval_approver"] if r["step"] == self.at]
+                if step_rows and all(r["state"] == "approved" for r in step_rows):   # the platform waits for the rows
                     self.at = "authorize" if self.at == "assess" else "go"
                     if self.at == "authorize":
                         self.inst.tables["sysapproval_approver"].append(
@@ -106,7 +106,7 @@ class FakeChange:
         self.inst.tables.setdefault("change_request", []).append({"sys_id": "chg1", "number": "CHG0040001",
                                                                   "correlation_id": CASE, "sys_created_by": "syn.svc.e2e_change"})
         self.inst.tables.setdefault("sysapproval_approver", []).append(
-            {"sys_id": "ap1", "sysapproval": "chg1", "approver": "appr1", "state": "requested", "step": "assess"})
+            {"sys_id": "ap1", "sysapproval": "chg1", "approver": self.row_for, "state": "requested", "step": "assess"})
         start = T0 + timedelta(days=2)
         self.values = {"change_sys_id": "chg1", "change_number": "CHG0040001", "change_type": "normal",
                        "request": arg["request"], "risk": {"tier": "low"}, "service": "SYN Order Fulfillment",
@@ -159,7 +159,8 @@ def setup(tmp_path, monkeypatch, tier="low"):
     return inst, clients, incs, audit
 
 
-def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False, then_resume=False):
+def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False, then_resume=False, row_for="appr1",
+             scenario=None):
     inst, clients, incs, audit = setup(tmp_path, monkeypatch)
     inst.linkers = linkers
     with pm.use(choices(tmp_path), tmp_path / "runs"):
@@ -178,12 +179,14 @@ def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False
         view = pm.View(clients["problem"], "test")
         world = pm.world(view, TAG)
         clock = Clock(T0)
-        ctx = Ctx(tag=TAG, policy=policy.load(), clock=clock, catalog=plan()["catalog"], clients=clients, view=view,
+        catalog = scenarios.apply(scenario, plan()["catalog"], "log_growth")
+        ctx = Ctx(tag=TAG, policy=policy.load(), clock=clock, catalog=catalog, clients=clients, view=view,
                   world=world, llm=True)
         w = tick.World(seed=42, stream=[], history=[], refs={}, codes={"planted": "Workaround provided",
                                                                        "other": "Solution provided"}, new_state="1")
         fake = FakeChange(inst)
         fake.deaf = deaf
+        fake.row_for = row_for
         if tier != "low":
             orig = fake.invoke
 
@@ -278,3 +281,24 @@ def test_only_a_case_held_at_approval_can_be_resumed():
     assert "not held at the approval step" in live.resumable({"terminal": "held_change", "decisions": [{"node": "go_no_go"}]})
     assert "not held at the approval step" in live.resumable({"terminal": "held_rca_unconfirmed",
                                                               "decisions": [{"node": "rca_confirm"}]})
+
+
+def test_a_hold_without_an_approval_row_is_noted_on_the_problem(tmp_path, monkeypatch):
+    """planted-c: High risk, and the change's group is one the approver is not in, so no row is addressed to it."""
+    inst, final, waits, fake, audit, _ = run_live(tmp_path, monkeypatch, tier="high", row_for="someone-else")
+    assert final["terminal"] == "held_change" and waits == []
+    assert [d["rule"] for d in final["decisions"][-2:]] == ["A1", "§5.5"] and final["decisions"][-2]["result"] == "hold"
+    notes = inst.tables["problem"][0]["work_notes"]
+    assert "A1 hold" in notes and "above delegated authority" in notes and "no approval row" in notes
+    assert inst.tables["sysapproval_approver"][0]["state"] == "requested"          # someone else's row is untouched
+    assert not [c for c in inst.calls if c[0] == "PATCH" and "sysapproval_approver" in c[1]]
+
+
+def test_e2e3_without_a_backout_trigger_the_approver_holds_on_criterion_c(tmp_path, monkeypatch):
+    inst, final, waits, fake, audit, _ = run_live(tmp_path, monkeypatch, scenario="no-backout-trigger")
+    assert final["terminal"] == scenarios.EXPECTED["no-backout-trigger"] == "held_change" and waits == []
+    a1 = [d for d in final["decisions"] if d["rule"] == "A1"]
+    assert len(a1) == 1 and a1[0]["result"] == "hold" and a1[0]["criteria"]["c"] is False and "c: false" in a1[0]["reason"]
+    row = inst.tables["sysapproval_approver"][0]
+    assert row["state"] == "requested" and "A1 hold" in row["comments"] and "c: false" in row["comments"]
+    assert "c: false" in inst.tables["problem"][0]["work_notes"]

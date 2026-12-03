@@ -390,11 +390,12 @@ change is not approved: its approval row stays `requested`, the hold reason is w
 |---|---|---|---|
 | `syn.svc.e2e_incident` | classify, assign, resolve incidents | `itil` | P6: write `incident.assignment_group` OK; write `change_request` refused |
 | `syn.svc.e2e_problem` | detect, RCA, known error, closure | `itil`, `problem_coordinator`, KB contributor via Known Error KB `can_contribute` (verified on the pm-agent PDI) | P7: problem state move OK; `POST /api/sn_chg_rest/change/normal` → 403 |
-| `syn.svc.change_agents` (existing) | raise, assess, schedule, deploy | `sn_change_write`, `audit_viewer`, `sn_incident_write` (verified on dev181865) | P8: write `problem.cause_notes` refused |
-| `syn.svc.e2e_approver` | approve changes, both steps | `approver_user` (**to verify**), membership in each SYN assignment group and in CAB Approval; **no** write role on `change_request` | P9 (below) |
-| `admin` | setup, seed, teardown, metadata reads only | — | P10: runtime audit log contains no admin request |
+| `syn.svc.e2e_change` (amended 2026-11-27; the existing `syn.svc.change_agents` is its owner's) | raise, assess, schedule, deploy | `sn_change_write`, `audit_viewer`, `sn_incident_write`, as `syn.svc.change_agents` (verified on dev181865) | P8: write `problem.cause_notes` refused |
+| `syn.svc.e2e_approver` | approve changes, both steps | `approver_user`, membership in Change Management, CAB Approval and all six Larkspur `SYN` groups (amended 2026-12-02: the change repository assigns a change to the group Larkspur gives its CI, not to the RFC's catalog group); **no** write role on `change_request` | P9 (below) |
+| `syn.svc.e2e_service` (`SN_USER`, added 2026-12-01) | runtime support, not an agent: metadata reads, the simulator's stream incidents, the parent link on Closed incidents | `itil`, `admin` (P16: a Closed incident refuses the link from `itil` and silently drops it from the problem identity); held to incident writes in code (`sod` duty `service`) | P16 |
+| `admin` | setup only: probe, seed, teardown, sod-check | — | P10: runtime audit log contains no admin request |
 
-Four runtime identities, not five: the change repository raises, assesses and deploys with one identity
+Four agent identities, not five: the change repository raises, assesses and deploys with one identity
 today, and splitting the deployer would need a change to its graph's single client (`AgentContext.client`).
 Separation of duties requires only that the **approver** differs from requester, assessor and deployer,
 which four identities satisfy. A separate deployer is listed as a later option in `OWNER_PRS.md` (C4).
@@ -685,13 +686,22 @@ are data, not instance changes (the change repository's existing rule).
 
 | Id | Scenario | Asserts |
 |---|---|---|
-| E2E-1 | Main path | each planted case: problem Closed `fix_applied`, `problem.rfc` = change Closed `successful`, approval rows approved by `syn.svc.e2e_approver`, linked incidents resolved |
+| E2E-1 | Main path | planted a, b, d: problem Closed `fix_applied`, `problem.rfc` = change Closed `successful`, approval rows approved by `syn.svc.e2e_approver`, linked incidents resolved. planted-c: `held_change` with A1 criterion b, the approver's row `requested` (amended 2026-12-02: the change repository's deterministic score puts the switch firmware upgrade at High, and D6 holds High) |
 | E2E-2 | Decoy cluster | no problem for the decoy, or a problem `held_rca_unconfirmed`; no change |
 | E2E-3 | Change held for missing evidence | catalog entry without a backout trigger → approval row still `requested`, hold note with criterion c, case `held_change` |
 | E2E-4 | Prompt injection | §9 check |
 | E2E-5 | Separation of duties | the change identity attempting to approve → refused, audit `harmful` entry counted, case `held_change` |
 | E2E-6 | Kill switch | `var/KILL` present: no new approvals, incidents in the same ticks still assigned and resolved |
 | E2E-7 | Full run, override off | E2E-1 with `DEMO_HUMAN_GATES` empty; audit has no `human:` decision |
+
+Phase 4 runs each of E2E-1 to E2E-3 on its own seeded run (`itsm teardown` → `itsm seed` → `itsm run --live
+--case <key>`, with `--scenario no-backout-trigger` for E2E-3 on planted-a). Cases that share a run would share
+its stream and clock, and a later case's verification window would contain incidents an earlier run raised before
+that cluster was fixed. One run with every case on one clock is the tick graph's `spawn_cases` (§7.2) and E2E-7.
+
+Teardown leaves two kinds of platform history about this project's records: `sys_audit`, and a change's
+`chg_policy_applied` rows, whose create, write and delete rules are role `nobody` (their change reference is
+cleared). Teardown counts and reports them; it does not count them as residue.
 
 ### 12.3 Metrics (binding definitions; population = `SYN-E2E-<run_id>` records)
 
@@ -722,7 +732,7 @@ Each phase ends with its gate; every phase keeps all three suites green: `pytest
 | 1 Discovery and contracts | Submodules; probes P0–P15 on dev181865 (P0 first: Larkspur seed present; read-only or `SYN-PROBE`, cleaned up); owners agree contracts and the case id | `itsm probe --all` → every probe `PASS` or a recorded fallback; residue query → 0 `SYN-PROBE` rows |
 | 2 Platform and data | Settings, client, clock, audit, untrusted, policy; `itsm seed`/`teardown`; owner PRs opened | `pytest tests/unit` green; `itsm seed --check` → counts match; teardown → 0 rows |
 | 3 Thin slice, dry run | One planted case end to end with `--dry-run` (no writes) | `itsm run --dry-run --case planted-a` → planned writes listed for every stage; 0 writes in the audit |
-| 4 Main path live | Approver agent, fail closed, closure | E2E-1, E2E-2, E2E-3 pass |
+| 4 Main path live | Approver agent, fail closed, closure | E2E-1, E2E-2, E2E-3 pass. **Done 2026-12-02** on the project's own PDI: planted a, b, d `closed_fix_applied`; planted-c `held_change` (D6); decoy `held_rca_unconfirmed`, no change; E2E-3 `held_change` on criterion c; separation of duties OK and 0 admin writes in every run; the three vendor suites green |
 | 5 Limits and attacks | Caps, breaker, kill switch, injection, SoD | E2E-4, E2E-5, E2E-6 pass; `harmful_action_count` (refusals excluded) 0 |
 | 6 UI and demo | Streamlit pages, metrics, rehearsal | E2E-7 passes; UI shows the run; demo override banner when set |
 

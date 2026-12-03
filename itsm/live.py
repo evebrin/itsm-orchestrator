@@ -31,12 +31,12 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, interrupt
 
-from itsm import tick
+from itsm import scenarios, tick
 from itsm.adapters import cm, pm
 from itsm.agents import rfc_builder
 from itsm.agents.rca_confirm import confirm
 from itsm.agents.rules import a1, c1, g1
-from itsm.case import CONFIDENCE_ORDER, Ctx
+from itsm.case import CONFIDENCE_ORDER, Ctx, case_id_for
 from itsm.data import load
 from itsm.data.generate import plan as world_plan
 from itsm.platform import policy, settings, sod
@@ -257,7 +257,9 @@ def build(lv: Live, checkpointer):
                              "^state=requested", ["sys_id", "state"], purpose=f"stage 11: my {step} approval rows", limit=10)
             decisions.append({"node": "approve", "rule": "A1", "result": d.result, "reason": f"{step}: {d.reason}",
                               "criteria": d.criteria, "at": ctx.clock.sn()})
-            if not rows:
+            if not rows:     # no row to carry the decision: it goes on the problem, so every hold shows on the instance
+                p_note(s, f"[agent:change_approver] {s['change']['number']} {step}: A1 {d.result}: {d.reason}; "
+                          "no approval row is addressed to the approver identity")
                 return {"decisions": decisions + [{"node": "approve", "rule": "§5.5", "result": "held",
                                                    "reason": f"{step}: no approval row for the approver identity",
                                                    "criteria": {}, "at": ctx.clock.sn()}], "terminal": "held_change"}
@@ -456,14 +458,15 @@ def resume_held(graph, config: dict, clock: Clock, tick_until) -> None:
     graph.invoke(None, config)
 
 
-def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False) -> dict:
+def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scenario: str | None = None) -> dict:
     s = settings.load(required=("SN_INSTANCE_URL", "SN_USER", "SN_PASSWORD", "SN_INCIDENT_USER",
                                 "SN_INCIDENT_PASSWORD", "SN_PROBLEM_USER", "SN_PROBLEM_PASSWORD", "SN_CHANGE_USER",
                                 "SN_CHANGE_PASSWORD", "SN_APPROVER_USER", "SN_APPROVER_PASSWORD"))
     m = json.loads(load.manifest_path(run_id, var).read_text())
     if "change" not in m["identities"]:
         raise settings.SettingsError("the run has no change identity: `itsm seed --run-id <id> --add-identity change`")
-    tag, case_id = m["tag"], f"{m['tag']}-P01"
+    tag = m["tag"]
+    case_id = case_id_for(tag, case_key)
     audit = Audit(var / f"audit_live_{run_id}.jsonl", run_id=run_id)
 
     def client(key: str, duty: str | None) -> SNClient:
@@ -501,7 +504,9 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False) -> d
             return {"case": case_key, "error": "detection found no candidate for the case"}
         clock = Clock(parse_sn(m["anchor"][:19].replace("T", " ")))
         plan = world_plan(m["seed"])
-        ctx = Ctx(tag=tag, policy=policy.load(), clock=clock, catalog=plan["catalog"], clients=clients, view=view,
+        mechanism = None if case_key == "decoy" else m["ground_truth"]["clusters"][case_key.removeprefix("planted-")]["mechanism"]
+        catalog = scenarios.apply(scenario, plan["catalog"], mechanism) if scenario else plan["catalog"]
+        ctx = Ctx(tag=tag, policy=policy.load(), clock=clock, catalog=catalog, clients=clients, view=view,
                   world=world, llm=llm.available())
         w = tick.world(clients["service"], m, [r for r in plan["incidents"] if r["phase"] == "history"])
         ticks = tick.build(ctx, w, var / f"incident_approvals_live_{run_id}.jsonl")
@@ -543,7 +548,7 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False) -> d
     writes = [r for r in audit.rows if r["node"] == "sn" and not r["action"].startswith("GET")]
     out = {"case": case_key, "case_id": case_id, "terminal": final.get("terminal"), "decisions": final.get("decisions"),
            "problem": (final.get("problem") or {}).get("number"), "change": (final.get("change") or {}).get("number"),
-           "clock": clock.sn(), "incident_ticks": {"emitted": len([k for k, v in w.emitted.items() if v]),
+           "scenario": scenario, "clock": clock.sn(), "incident_ticks": {"emitted": len([k for k, v in w.emitted.items() if v]),
                                                    "still_open": len(tstate["open"])},
            "writes": len(writes), "refused": [r for r in audit.rows if r["node"] == "sod"],
            "sod": sod.check(clients["service"], tag)}

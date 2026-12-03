@@ -95,3 +95,10 @@ def test_low_confidence_cluster_is_not_opened(tmp_path, conf, terminal):
     with pm.use(choices, tmp_path / "runs"):
         final = build(make(({}, {}))).invoke({"case_id": "c", "candidate": {**cand, "confidence": conf}, "decisions": []})
     assert final["terminal"] == terminal and not inst.calls
+
+
+def test_each_case_has_its_own_case_id():
+    from itsm.case import CASE_NUMBERS, case_id_for
+
+    ids = [case_id_for(TAG, k) for k in ("planted-a", "planted-b", "planted-c", "planted-d", "decoy")]
+    assert ids[0] == f"{TAG}-P01" and ids[-1] == f"{TAG}-P05" and len(set(ids)) == len(CASE_NUMBERS) == 5

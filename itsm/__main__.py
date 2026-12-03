@@ -118,6 +118,9 @@ def cmd_teardown(a: argparse.Namespace) -> int:
 
     out = load.teardown(_admin(), a.run_id, state_api=a.state_api)
     print("deleted: " + (", ".join(f"{n} {t}" for t, n in out["deleted"].items()) or "nothing"))
+    if any(out.get("platform_history", {}).values()):
+        print("kept as platform history (no one may delete them): "
+              + ", ".join(f"{n} {t}" for t, n in out["platform_history"].items() if n))
     if out["refused"]:
         print("refused by the instance (left in place): " + ", ".join(f"{n} {t}" for t, n in out["refused"].items()))
     print(f"left: {out['left']}; records this project did not create unchanged: {out['untagged_unchanged']}")
@@ -131,17 +134,18 @@ def cmd_run(a: argparse.Namespace) -> int:
     if a.dry_run == a.live:
         print("choose one of --dry-run or --live")
         return 2
-    if a.resume and not a.live:
-        print("--resume needs --live")
+    if (a.resume or a.scenario) and not a.live:
+        print("--resume and --scenario need --live")
         return 2
     if a.live:
         from itsm import live
 
-        out = live.run(a.run_id, a.case, resume=a.resume)
+        out = live.run(a.run_id, a.case, resume=a.resume, scenario=a.scenario)
         if out.get("error"):
             print(f"{out['case']}: {out['error']}")
             return 1
-        print(f"live {out['case_id']} ({out['case']}): problem {out['problem']}, change {out['change']}, clock {out['clock']}")
+        print(f"live {out['case_id']} ({out['case']}{', scenario ' + out['scenario'] if out.get('scenario') else ''}): "
+              f"problem {out['problem']}, change {out['change']}, clock {out['clock']}")
         for d in out["decisions"] or []:
             print(f"  {d['node']:13} {d['rule']:5} {d['result']}: {d['reason'][:110]}")
         print(f"incident stages: {out['incident_ticks']}; writes sent: {out['writes']}; out-of-duty refusals: "
@@ -198,10 +202,11 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--state-api", action="store_true", help="also remove pm-agent's state API (shared by every run)")
     r2 = sub.add_parser("run", help="drive one case through the case graph")
     r2.add_argument("--run-id", required=True)
-    r2.add_argument("--case", required=True, choices=["planted-a", "planted-b", "planted-c", "planted-d", "decoy"])
+    r2.add_argument("--case", required=True, choices=["planted-a", "planted-b", "planted-c", "planted-d", "decoy"])  # CASE_NUMBERS
     r2.add_argument("--dry-run", action="store_true", help="read the instance, plan every write, send none")
     r2.add_argument("--live", action="store_true", help="phase 4: send the writes (one case, the shared PDI)")
     r2.add_argument("--resume", action="store_true", help="with --live: continue a case held at the approval step")
+    r2.add_argument("--scenario", choices=["no-backout-trigger"], help="with --live: an E2E scenario (itsm.scenarios)")
     c = sub.add_parser("sod-check", help="separation of duties: who created the run's changes (read-only, admin)")
     c.add_argument("--run-id", required=True)
     a = ap.parse_args(argv)

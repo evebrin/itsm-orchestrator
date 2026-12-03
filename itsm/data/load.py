@@ -29,6 +29,10 @@ from itsm.platform.settings import ROOT, write_env
 from itsm.platform.sn import SNClient, SNError
 from itsm.probes import APPROVER_GROUPS, ROLES
 
+# the change repository's Larkspur seed groups (its data/load.py "group created" lines)
+LARKSPUR_GROUPS = ("SYN Fulfillment DevOps", "SYN Payments DevOps", "SYN Platform Ops", "SYN Release Management",
+                   "SYN Service Desk", "SYN Store DevOps")
+
 RUN_ID = re.compile(r"^\d{8}-\d{4}$")
 USER_PREFIX = "syn.svc.e2e_"
 DUTIES = ("incident", "problem", "change", "approver", "service")
@@ -36,8 +40,11 @@ ENV_KEYS = {d: (f"SN_{d.upper()}_USER", f"SN_{d.upper()}_PASSWORD") for d in DUT
 ENV_KEYS["service"] = ("SN_USER", "SN_PASSWORD")   # the runtime service account (itsm run), not an agent
 CLOSE_LABELS = {"planted": "Workaround provided", "other": "Solution provided"}  # P12 read these labels
 CHANGE_CHILDREN = (("sysapproval_approver", "sysapproval"), ("sysapproval_group", "parent"),
-                   ("change_task", "change_request"), ("task_cmdb_ci_service", "task"),
-                   ("conflict", "change"), ("chg_policy_applied", "change_request"))
+                   ("change_task", "change_request"), ("task_cmdb_ci_service", "task"), ("conflict", "change"))
+# the platform's own record of the change policies it applied: create, write and delete are role `nobody` (2026-12-02),
+# so nobody can remove them; like sys_audit they stay as platform history (their change reference is cleared).
+# Counted and reported, not deleted and not residue.
+PLATFORM_HISTORY = (("chg_policy_applied", "change_request"),)
 # the platform removes a task's affected-CI rows with the task and refuses deleting them directly (403 on the shared
 # PDI, 2026-11-30): they are only counted afterwards
 TASK_CASCADED = (("task_ci", "task"),)
@@ -139,7 +146,11 @@ def seed(admin: SNClient, run_id: str, *, env_path: Path | None = None, var: Pat
     codes = {k: _choice(admin, "incident", "close_code", v) for k, v in CLOSE_LABELS.items()}
 
     # identities first: a failure later still leaves a manifest teardown can use
-    approver_groups = sorted(set(APPROVER_GROUPS) | {r["assignment_group"] for r in history if r["cluster"] in "abcd"})
+    # the change repository assigns a change to the group Larkspur gives its CI, not to the RFC's catalog group, so the
+    # approver is in every Larkspur group (planted-c, 2026-12-02: SYN Store DevOps); membership only puts it on the
+    # approval rows, and A1 still decides every one
+    approver_groups = sorted(set(APPROVER_GROUPS) | set(LARKSPUR_GROUPS)
+                             | {r["assignment_group"] for r in history if r["cluster"] in "abcd"})
     groups.update(_ids(admin, "sys_user_group", "name", set(approver_groups) - set(groups), "metadata: groups"))
     env = {}
     for duty in DUTIES:
@@ -235,6 +246,7 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: 
     m = json.loads(path.read_text()) if path.exists() else {"identities": {}, "baseline": None}
     deleted: dict[str, int] = {}
     refused: dict[str, int] = {}
+    history: dict[str, int] = {}
     changes: list[str] = []
     problems: list[str] = []
     articles: list[str] = []
@@ -260,6 +272,9 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: 
             for table, ref in CHANGE_CHILDREN:
                 drop(table, admin.list(table, f"{ref}={_value(chg['sys_id'])}", ["sys_id"], purpose=f"cleanup: {table}",
                                        limit=1000), lambda r: True)
+            for table, ref in PLATFORM_HISTORY:
+                n = admin.count(table, f"{ref}={_value(chg['sys_id'])}", purpose=f"cleanup: {table} (kept)")
+                history[table] = history.get(table, 0) + n
             drop("change_request", [chg], tagged)
             changes.append(_value(chg["sys_id"]))
     for prefix in (f"[{t}]", f"[{t}-"):  # title prefix of the run or of one of its cases
@@ -309,7 +324,8 @@ def teardown(admin: SNClient, run_id: str, var: Path = ROOT / "var", state_api: 
         unchanged = {k: now[k] == v for k, v in m["baseline"].items()}
     if not any(left.values()) and path.exists():
         path.rename(path.with_name(path.stem + ".torn-down.json"))
-    return {"deleted": deleted, "refused": refused, "left": left, "untagged_unchanged": unchanged}
+    return {"deleted": deleted, "refused": refused, "left": left, "untagged_unchanged": unchanged,
+            "platform_history": history}
 
 
 def _list_if_table(admin: SNClient, table: str, query: str) -> list[dict]:

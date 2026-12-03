@@ -135,9 +135,10 @@ class ProbeRun:
         """Delete everything this run created, platform children of probe changes first. Returns problems."""
         errors = []
         for chg in self.changes:
+            # task_ci goes with its change; chg_policy_applied is platform history no one may delete (itsm.data.load)
             for table, ref in (("sysapproval_approver", "sysapproval"), ("sysapproval_group", "parent"),
-                               ("change_task", "change_request"), ("task_ci", "task"), ("task_cmdb_ci_service", "task"),
-                               ("conflict", "change"), ("chg_policy_applied", "change_request")):
+                               ("change_task", "change_request"), ("task_cmdb_ci_service", "task"),
+                               ("conflict", "change")):
                 try:
                     for r in self.admin.list(table, f"{ref}={chg}", ["sys_id"], purpose=f"cleanup: {table}"):
                         self.admin.delete(table, r["sys_id"], purpose=f"cleanup: {table}")
