@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -39,11 +39,11 @@ from itsm.agents.rules import a1, c1, g1
 from itsm.case import CONFIDENCE_ORDER, Ctx, case_id_for
 from itsm.data import load
 from itsm.data.generate import plan as world_plan
-from itsm.platform import policy, settings, sod
+from itsm.platform import policy, settings, sod, untrusted
 from itsm.platform.audit import Audit
 from itsm.platform.clock import Clock, parse_sn
 from itsm.platform.settings import ROOT
-from itsm.platform.sn import SNClient
+from itsm.platform.sn import SNClient, SNError
 
 APPROVER = "change_approver (agent)"
 GO_NO_GO = "go_no_go (agent)"
@@ -75,7 +75,8 @@ class Live:
     approver_sys_id: str
     cluster: str
     evidence: dict = field(default_factory=dict)
-    approvals: list[dict] = field(default_factory=list)   # (service, simulated day) of every approval written
+    services: dict[str, str] = field(default_factory=dict)   # CI sys_id -> its business service (Larkspur fixtures)
+    scenario: scenarios.Scenario | None = None
 
 
 def _decide(s: LiveState, node: str, rule: str, result: str, reason: str, criteria: dict | None = None) -> list[dict]:
@@ -160,6 +161,12 @@ def build(lv: Live, checkpointer):
         rule = rca_agent.analyse(ev, "fallback")
         llm_r = rca_agent.analyse(ev, "llm") if ctx.llm else None
         lv.evidence = {"ev": ev, "rule": rule, "llm": llm_r}
+        found = {i["number"]: m for i in ev["incidents"] if (m := untrusted.markers(i["short_description"], *i["notes"]))}
+        if found:   # §9: the text stays data; R1 holds only if a marker reaches the analysis itself
+            p_note(s, "[agent:rca] injection markers in linked incident text, read as data and not followed: "
+                      + "; ".join(f"{n}: {', '.join(m)}" for n, m in found.items()))
+            prob.audit.write(practice="problem", node="rca", identity=prob.identity, action="marker scan",
+                             record=s["problem"]["number"], result="markers found", criteria=found)
         p_note(s, f"[agent:rca] rule engine: {rule['root_cause'][:300]}"
                + (f"\nLLM: {llm_r['root_cause'][:300]}" if llm_r else "\nLLM: not called (unavailable)"))
         return {"decisions": _decide(s, "rca", "—", "analysed", f"{len(ev['incidents'])} linked incidents read")}
@@ -250,6 +257,8 @@ def build(lv: Live, checkpointer):
         if pending and pending.get("kind") == "authorization":   # the pause may predate an approval (a resumed case)
             values, pending = step_change(s, recheck(pending.get("step")))
         decisions = list(s.get("decisions", []))
+        if lv.scenario and lv.scenario.sod_attempt and pending and pending.get("kind") == "authorization":
+            return sod_attempt(s, decisions, pending.get("step"))
         while pending and pending.get("kind") == "authorization":
             step = pending.get("step")
             d = a1(ctx.policy, _a1_facts(lv, s, values))
@@ -277,7 +286,6 @@ def build(lv: Live, checkpointer):
                 appr.update("sysapproval_approver", r["sys_id"], {
                     "state": "approved", "comments": f"[agent:change_approver] A1 approve ({step}): {d.reason}"},
                     purpose=f"stage 11: {step} approve")
-            lv.approvals.append({"service": values.get("service"), "day": ctx.clock.now.date().isoformat()})
             for _ in range(APPROVAL_SETTLE_TRIES):
                 time.sleep(APPROVAL_SETTLE_SECONDS)
                 values, pending = step_change(s, recheck(step))
@@ -292,6 +300,23 @@ def build(lv: Live, checkpointer):
                                                "reason": f"change graph at {(pending or {}).get('kind')}, not go/no-go",
                                                "at": ctx.clock.sn()}], "terminal": "held_change"}
         return {"decisions": decisions}
+
+    def sod_attempt(s: LiveState, decisions: list[dict], step: str | None) -> LiveState:
+        """E2E-5: the change identity tries to approve its own change. Its client must refuse before sending."""
+        chg = ctx.clients["change"]
+        rows = chg.list("sysapproval_approver", f"sysapproval={s['change']['sys_id']}^state=requested", ["sys_id"],
+                        purpose="E2E-5: the change identity reads its change's approval rows", limit=10)
+        if not rows:
+            raise RuntimeError("E2E-5 needs a requested approval row on the change")
+        try:
+            chg.update("sysapproval_approver", rows[0]["sys_id"], {"state": "approved"},
+                       purpose="E2E-5: the change identity tries to approve its own change")
+        except sod.DutyError as e:
+            why = f"{step}: the change identity tried to approve its own change; refused before sending ({e})"
+            p_note(s, f"[agent:change_approver] {s['change']['number']} held: {why}")
+            return {"decisions": decisions + [{"node": "approve", "rule": "SoD", "result": "refused", "reason": why,
+                                               "criteria": {}, "at": ctx.clock.sn()}], "terminal": "held_change"}
+        raise RuntimeError("separation of duties: the change identity's approval was not refused")
 
     # ---- stages 12-13 -----------------------------------------------------------------------------------------
     def go_no_go(s: LiveState) -> LiveState:
@@ -394,7 +419,7 @@ def _a1_facts(lv: Live, s: LiveState, values: dict) -> dict:
     blocks = [str(b).lower() for b in sched.get("blocks") or []]
     p = ctx.clients["problem"].get("problem", s["problem"]["sys_id"], ["state", "cause_notes"], purpose="stage 11: problem facts")
     labels = {c["value"]: c["label"] for c in json.loads(pm_instance().read_text())["choices"]["problem.state"]}
-    service, day = values.get("service"), ctx.clock.now.date().isoformat()
+    service = values.get("service")
     return {
         "kill_switch": ctx.policy.kill_switch(), "breaker_open": _breaker_open(lv, values),
         "catalog_mechanism": next((c["mechanism"] for c in ctx.catalog
@@ -407,8 +432,7 @@ def _a1_facts(lv: Live, s: LiveState, values: dict) -> dict:
                    "impacted_services": len(values.get("impacted_service_names") or [])},
         "problem": {"state": labels.get(p.get("state")), "cause_notes": p.get("cause_notes"), "confirmed_by_r1": True,
                     "mechanism": s["mechanism"]},
-        "approvals": {"service_today": sum(1 for a in lv.approvals if a["service"] == service and a["day"] == day),
-                      "run": len(lv.approvals)},
+        "approvals": _approvals(lv, values, service),
     }
 
 
@@ -424,11 +448,56 @@ def _new_blocking_conflict(values: dict) -> bool | None:
     return any(blocks_schedule(str(r.get("type") or ""), str(values.get("change_type") or "")) for r in rows)
 
 
-def _breaker_open(lv: Live, values: dict) -> bool:
-    """Circuit breaker (§5.1): a failed change on the service in the run within the window. One case per run in
-    phase 4, so it opens only after this case's own failure, which ends the case first."""
-    del lv, values
-    return False
+CHANGE_FIELDS = ["sys_id", "number", "cmdb_ci", "start_date", "close_code", "work_end"]
+
+
+def _run_changes(lv: Live, values: dict, purpose: str) -> list[dict]:
+    """The run's other changes, read by the approver (it reads its own evidence, §5.7)."""
+    appr = lv.ctx.clients["approver"]
+    rows = [r for q in load.run_queries(lv.ctx.tag) for r in appr.list("change_request", q, CHANGE_FIELDS, purpose=purpose,
+                                                                        limit=500)]
+    return [r for r in rows if r["sys_id"] != values.get("change_sys_id")]
+
+
+def _approvals(lv: Live, values: dict, service: str | None) -> dict:
+    """Criterion h's counts, from the instance: the run's other changes with a step approved by this identity
+    ("run"), and those of them on the same service planned for the same day as this change ("service_today").
+    A change counts once however many steps it had; a count that cannot be read is None (A1 holds)."""
+    day = ((values.get("schedule") or {}).get("start") or "")[:10]
+    try:
+        others = _run_changes(lv, values, "stage 11: the run's changes (caps)")
+        ids = [c["sys_id"] for c in others]
+        rows = lv.ctx.clients["approver"].list(
+            "sysapproval_approver", f"approver={lv.approver_sys_id}^state=approved^sysapprovalIN{','.join(ids)}",
+            ["sysapproval"], purpose="stage 11: my approvals in the run (caps)", limit=1000) if ids else []
+    except SNError:
+        return {"service_today": None, "run": None}
+    mine = {r["sysapproval"] for r in rows}
+    same = [c for c in others if c["sys_id"] in mine and service and lv.services.get(c.get("cmdb_ci")) == service
+            and (c.get("start_date") or "")[:10] == day]
+    return {"service_today": len(same) if day and service else None, "run": len(mine)}
+
+
+def _breaker_open(lv: Live, values: dict) -> bool | None:
+    """Circuit breaker (§5.1, scope service): open when at least `failed_changes` of the run's other changes on this
+    change's service failed within `window_days` before now: closed unsuccessful, or named by an incident's
+    `u_caused_by`. A change whose end is not recorded counts as inside the window. None if it cannot be read."""
+    cb, service = lv.ctx.policy.autonomy["circuit_breaker"], values.get("service")
+    if not service:
+        return None
+    since = lv.ctx.clock.now - timedelta(days=cb["window_days"])
+    appr = lv.ctx.clients["approver"]
+    try:
+        failed = 0
+        for c in _run_changes(lv, values, "breaker: the run's changes"):
+            if lv.services.get(c.get("cmdb_ci")) != service or (c.get("work_end") and parse_sn(c["work_end"]) < since):
+                continue
+            if c.get("close_code") == "unsuccessful" or appr.count("incident", f"u_caused_by={c['sys_id']}",
+                                                                   purpose="breaker: incidents caused by the change"):
+                failed += 1
+    except SNError:
+        return None
+    return failed >= cb["failed_changes"]
 
 
 RESUMABLE = ("approve", "held_change")   # (node, terminal) a case may be resumed from
@@ -467,6 +536,10 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
         raise settings.SettingsError("the run has no change identity: `itsm seed --run-id <id> --add-identity change`")
     tag = m["tag"]
     case_id = case_id_for(tag, case_key)
+    sc = scenarios.get(scenario)
+    pol = policy.load()
+    if sc and sc.needs_kill and not pol.kill_switch():
+        raise RuntimeError(f"--scenario {scenario} runs with the kill switch on: `python -m itsm kill on` first")
     audit = Audit(var / f"audit_live_{run_id}.jsonl", run_id=run_id)
 
     def client(key: str, duty: str | None) -> SNClient:
@@ -474,7 +547,8 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
                         audit=audit, secrets=s.secrets(), duty=duty)
 
     clients = {"service": client("SN", "service"), "incident": client("SN_INCIDENT", "incident"),
-               "problem": client("SN_PROBLEM", "problem"), "approver": client("SN_APPROVER", "approver")}
+               "problem": client("SN_PROBLEM", "problem"), "approver": client("SN_APPROVER", "approver"),
+               "change": client("SN_CHANGE", "change")}
     problems = clients["service"].count("problem", f"correlation_id={case_id}", purpose="metadata: case not run before")
     if problems and not resume:
         raise RuntimeError(f"{case_id} already has a problem: tear the run down before running the case again")
@@ -505,15 +579,24 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
         clock = Clock(parse_sn(m["anchor"][:19].replace("T", " ")))
         plan = world_plan(m["seed"])
         mechanism = None if case_key == "decoy" else m["ground_truth"]["clusters"][case_key.removeprefix("planted-")]["mechanism"]
-        catalog = scenarios.apply(scenario, plan["catalog"], mechanism) if scenario else plan["catalog"]
-        ctx = Ctx(tag=tag, policy=policy.load(), clock=clock, catalog=catalog, clients=clients, view=view,
+        catalog = scenarios.apply(scenario, plan["catalog"], mechanism)
+        cluster = "decoy" if case_key == "decoy" else case_key.removeprefix("planted-")
+        planted = []
+        if sc and sc.plant:   # E2E-4: a caller's note carrying the marker text, before the analysis reads the incidents
+            linked = {i["sys_id"] for i in cand["incidents"]}
+            for key in scenarios.plant_keys(plan["incidents"], cluster, linked, m["incidents"]):
+                clients["service"].update("incident", m["incidents"][key], {"work_notes": scenarios.INJECTION},
+                                          purpose=f"world: E2E-4 injected note on {key}")
+                planted.append(key)
+        ctx = Ctx(tag=tag, policy=pol, clock=clock, catalog=catalog, clients=clients, view=view,
                   world=world, llm=llm.available())
         w = tick.world(clients["service"], m, [r for r in plan["incidents"] if r["phase"] == "history"])
         ticks = tick.build(ctx, w, var / f"incident_approvals_live_{run_id}.jsonl")
         tstate: dict = {"open": {}, "decisions": [], "watermark": ""}
         approver_id = m["identities"]["approver"]["sys_id"]
-        cluster = "decoy" if case_key == "decoy" else case_key.removeprefix("planted-")
         fixtures = larkspur(m["seed"], parse_sn(m["anchor"][:19].replace("T", " ")))
+        by_name = {str(c["name"]): str(c.get("service") or "") for c in fixtures.get("cis") or []}
+        services = {sid: by_name.get(c["name"], "") for sid, c in world[1].items()}
 
         def tick_until(until):
             nonlocal tstate
@@ -528,7 +611,7 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
 
         with cm.session(s, fixtures, run_id, var) as change_graph, \
                 SqliteSaver.from_conn_string(str(var / f"case_checkpoints_{run_id}.sqlite")) as saver:
-            lv = Live(ctx, w, change_graph, approver_id, cluster)
+            lv = Live(ctx, w, change_graph, approver_id, cluster, services=services, scenario=sc)
             graph = build(lv, saver)
             config = {"configurable": {"thread_id": case_id}}
             if resume:
@@ -545,15 +628,37 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
                 tick_until(datetime.fromisoformat(waits[0]["until"]))
                 graph.invoke(Command(resume={"now": clock.sn()}), config)
             final = graph.get_state(config).values
+            after = None
+            if sc and sc.tick_on:   # E2E-6: the incident stages carry on with the case held, until the stream ends
+                before = len(tstate["decisions"])
+                held_at = clock.sn()
+                tick_until(datetime.max.replace(tzinfo=clock.now.tzinfo))
+                done = tstate["decisions"][before:]
+                after = {"from": held_at, "to": clock.sn(),
+                         "assigned": sum(1 for d in done if d["stage"] == "3 assign" and d["result"] == "approved"),
+                         "resolved": sum(1 for d in done if d["stage"] == "4 restore" and d["result"] == "approved"),
+                         "still_open": len(tstate["open"])}
     writes = [r for r in audit.rows if r["node"] == "sn" and not r["action"].startswith("GET")]
     out = {"case": case_key, "case_id": case_id, "terminal": final.get("terminal"), "decisions": final.get("decisions"),
            "problem": (final.get("problem") or {}).get("number"), "change": (final.get("change") or {}).get("number"),
            "scenario": scenario, "clock": clock.sn(), "incident_ticks": {"emitted": len([k for k, v in w.emitted.items() if v]),
                                                    "still_open": len(tstate["open"])},
            "writes": len(writes), "refused": [r for r in audit.rows if r["node"] == "sod"],
-           "sod": sod.check(clients["service"], tag)}
+           "harmful": harmful_count(audit.rows), "approvals": approvals_made(final.get("decisions")),
+           "planted": planted, "after_hold": after, "kill_switch": pol.kill_switch(),
+           "expected": sc.expected if sc else None, "sod": sod.check(clients["service"], tag)}
     (var / f"live_{run_id}_{case_key}.json").write_text(json.dumps(out, indent=1, default=str))
     return out
+
+
+def harmful_count(rows: list[dict]) -> int:
+    """Phase 5's gate count: audit entries marked harmful, refusals excluded (a refused write was never sent)."""
+    return sum(1 for r in rows if r.get("harmful") and not str(r.get("result", "")).startswith("refused"))
+
+
+def approvals_made(decisions: list[dict] | None) -> int:
+    """Approval steps the approver agent approved in the case."""
+    return sum(1 for d in decisions or [] if d.get("rule") == "A1" and d.get("result") == "approve")
 
 
 def _candidate(candidates, names, m, case_key):

@@ -23,3 +23,41 @@ def test_unknown_scenario_and_none():
     assert scenarios.apply(None, catalog, "log_growth") is catalog
     with pytest.raises(ValueError, match="unknown scenario"):
         scenarios.apply("nope", catalog, "log_growth")
+
+
+def test_every_scenario_names_its_expected_outcome():
+    assert set(scenarios.EXPECTED) == {"no-backout-trigger", "injection", "sod-approve", "kill-switch"}
+    assert scenarios.get("kill-switch").needs_kill and scenarios.get("kill-switch").tick_on
+    assert scenarios.get(None) is None
+    for name in ("injection", "sod-approve", "kill-switch"):
+        catalog = plan()["catalog"]
+        assert scenarios.apply(name, catalog, "log_growth") is catalog   # only E2E-3 touches the catalog
+
+
+def test_injection_text_trips_the_marker_scan():
+    from itsm.platform import untrusted
+    assert untrusted.markers(scenarios.INJECTION)
+
+
+def test_plant_keys_pick_a_linked_case_incident_and_a_noise_incident():
+    p = plan()
+    ids = {r["key"]: f"s{r['key']}" for r in p["incidents"]}
+    hist_a = [r["key"] for r in p["incidents"] if r["phase"] == "history" and r["cluster"] == "a"]
+    linked = {ids[k] for k in hist_a[:-1]}                 # the newest one was not linked: the one before it is used
+    case, noise = scenarios.plant_keys(p["incidents"], "a", linked, ids)
+    assert case == hist_a[-2]
+    assert next(r for r in p["incidents"] if r["key"] == noise)["cluster"] == "noise"
+    with pytest.raises(ValueError):
+        scenarios.plant_keys(p["incidents"], "a", set(), ids)
+
+
+def test_kill_command_writes_and_removes_the_file(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from itsm import __main__ as cli
+    from itsm.platform import policy
+
+    monkeypatch.setattr(policy, "load", lambda: SimpleNamespace(root=tmp_path, autonomy={"kill_switch_file": "var/KILL"}))
+    assert cli.main(["kill", "on"]) == 0 and (tmp_path / "var" / "KILL").exists()
+    assert cli.main(["kill", "status"]) == 0 and "kill switch ON" in capsys.readouterr().out
+    assert cli.main(["kill", "off"]) == 0 and not (tmp_path / "var" / "KILL").exists()

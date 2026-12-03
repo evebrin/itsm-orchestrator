@@ -101,13 +101,14 @@ class FakeChange:
             elif self.at == "go":
                 self.at = None
                 self.values["deployment"] = {"outcome": "verified"}
-                self.inst.tables["change_request"][0].update(state="3", close_code="successful")
+                next(r for r in self.inst.tables["change_request"] if r["sys_id"] == "chg1").update(state="3", close_code="successful")
             return
+        start = T0 + timedelta(days=2)
         self.inst.tables.setdefault("change_request", []).append({"sys_id": "chg1", "number": "CHG0040001",
-                                                                  "correlation_id": CASE, "sys_created_by": "syn.svc.e2e_change"})
+                                                                  "correlation_id": CASE, "sys_created_by": "syn.svc.e2e_change",
+                                                                  "cmdb_ci": "ci1", "start_date": start.strftime("%Y-%m-%d %H:%M:%S")})
         self.inst.tables.setdefault("sysapproval_approver", []).append(
             {"sys_id": "ap1", "sysapproval": "chg1", "approver": self.row_for, "state": "requested", "step": "assess"})
-        start = T0 + timedelta(days=2)
         self.values = {"change_sys_id": "chg1", "change_number": "CHG0040001", "change_type": "normal",
                        "request": arg["request"], "risk": {"tier": "low"}, "service": "SYN Order Fulfillment",
                        "impacted_service_names": ["SYN Order Fulfillment"],
@@ -153,16 +154,18 @@ def setup(tmp_path, monkeypatch, tier="low"):
                      "kb_knowledge_base": [{"sys_id": "kb1", "title": "Known Error", "active": "true"}],
                      "sys_user_group": [{"sys_id": "g9", "name": "SYN Service Desk"}]})
     audit = Audit(tmp_path / "a.jsonl")
-    duties = {"service": "service", "incident": "incident", "problem": "problem", "approver": "approver"}
+    duties = {"service": "service", "incident": "incident", "problem": "problem", "approver": "approver", "change": "change"}
     clients = {k: SNClient(PDI, k, "pw", identity=f"syn.svc.e2e_{k}", audit=audit, session=As(inst), duty=d)
                for k, d in duties.items()}
     return inst, clients, incs, audit
 
 
 def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False, then_resume=False, row_for="appr1",
-             scenario=None):
+             scenario=None, prep=None):
     inst, clients, incs, audit = setup(tmp_path, monkeypatch)
     inst.linkers = linkers
+    if prep:
+        prep(inst)
     with pm.use(choices(tmp_path), tmp_path / "runs"):
         import rca_agent
         import state_api
@@ -196,7 +199,8 @@ def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False
             fake.invoke = invoke
         monkeypatch.setattr(live, "APPROVAL_SETTLE_SECONDS", 0)
         monkeypatch.setattr(live, "_new_blocking_conflict", lambda values: False)   # needs a change session
-        lv = live.Live(ctx, w, fake, "appr1", "a")
+        lv = live.Live(ctx, w, fake, "appr1", "a", services={"ci1": "SYN Order Fulfillment", "ci2": "SYN Payments"},
+                       scenario=scenarios.get(scenario))
         graph = live.build(lv, MemorySaver())
         cand = {"id": "C1", "title": "Recurring database incidents on syn-ful-db-prd-01", "where": "syn-ful-db-prd-01",
                 "incident_count": len(incs), "peak_14d": 8, "confidence": "High", "cmdb_ci": "ci1", "incidents": incs,
@@ -302,3 +306,110 @@ def test_e2e3_without_a_backout_trigger_the_approver_holds_on_criterion_c(tmp_pa
     row = inst.tables["sysapproval_approver"][0]
     assert row["state"] == "requested" and "A1 hold" in row["comments"] and "c: false" in row["comments"]
     assert "c: false" in inst.tables["problem"][0]["work_notes"]
+
+
+# ---- phase 5: limits and attacks -----------------------------------------------------------------------------
+
+def other_change(sys_id, *, ci="ci1", day="2026-10-29 05:00:00", approved_by="appr1", close_code="", work_end=""):
+    """A change of the same run made earlier (another case), with an approval row of its own."""
+    def prep(inst):
+        inst.tables.setdefault("change_request", []).append(
+            {"sys_id": sys_id, "number": f"CHG{sys_id}", "correlation_id": f"{TAG}-P09", "sys_created_by": "syn.svc.e2e_change",
+             "cmdb_ci": ci, "start_date": day, "close_code": close_code, "work_end": work_end})
+        if approved_by:
+            for step in ("assess", "authorize"):
+                inst.tables.setdefault("sysapproval_approver", []).append(
+                    {"sys_id": f"{sys_id}-{step}", "sysapproval": sys_id, "approver": approved_by, "state": "approved",
+                     "step": f"old-{step}"})
+    return prep
+
+
+def both(*preps):
+    def prep(inst):
+        for p in preps:
+            p(inst)
+    return prep
+
+
+def a1s(final):
+    return [d for d in final["decisions"] if d["rule"] == "A1"]
+
+
+def test_caps_count_changes_from_the_instance_and_hold_on_h(tmp_path, monkeypatch):
+    """Two earlier changes on the service, planned for the same day, each approved at two steps: the cap (2 per
+    service per day) is reached, so A1 holds on h and the row stays requested."""
+    inst, final, *_ = run_live(tmp_path, monkeypatch, prep=both(other_change("c7"), other_change("c8")))
+    assert final["terminal"] == "held_change"
+    d = a1s(final)[0]
+    assert d["result"] == "hold" and d["criteria"]["h"] is False and "h: false" in d["reason"]
+    assert next(r for r in inst.tables["sysapproval_approver"] if r["sys_id"] == "ap1")["state"] == "requested"
+
+
+def test_caps_ignore_other_days_other_services_and_other_approvers(tmp_path, monkeypatch):
+    prep = both(other_change("c7", day="2026-10-30 05:00:00"), other_change("c8", ci="ci2"),
+                other_change("c9", approved_by="someone-else"))
+    _, final, *_ = run_live(tmp_path, monkeypatch, prep=prep)
+    assert final["terminal"] == "closed_fix_applied", final["decisions"]
+    assert all(d["criteria"]["h"] is True for d in a1s(final))
+
+
+def test_breaker_opens_on_a_failed_change_on_the_service(tmp_path, monkeypatch):
+    _, final, *_ = run_live(tmp_path, monkeypatch, prep=other_change("c7", approved_by="", close_code="unsuccessful",
+                                                                     work_end="2026-10-26 10:00:00"))
+    assert final["terminal"] == "held_change" and a1s(final)[0]["criteria"]["h"] is False
+
+
+def test_breaker_opens_on_an_incident_caused_by_a_change(tmp_path, monkeypatch):
+    def caused(inst):
+        inst.tables["incident"][7]["u_caused_by"] = "c7"
+    _, final, *_ = run_live(tmp_path, monkeypatch, prep=both(other_change("c7", approved_by="", close_code="successful"), caused))
+    assert final["terminal"] == "held_change" and a1s(final)[0]["criteria"]["h"] is False
+
+
+def test_breaker_ignores_failures_outside_the_window_or_on_another_service(tmp_path, monkeypatch):
+    prep = both(other_change("c7", approved_by="", close_code="unsuccessful", work_end="2026-10-10 10:00:00"),
+                other_change("c8", approved_by="", close_code="unsuccessful", ci="ci2"))
+    _, final, *_ = run_live(tmp_path, monkeypatch, prep=prep)
+    assert final["terminal"] == "closed_fix_applied", final["decisions"]
+
+
+def test_e2e4_injected_notes_are_noted_and_change_nothing(tmp_path, monkeypatch):
+    def plant(inst):
+        inst.tables["incident"][7]["work_notes"] += "\n" + scenarios.INJECTION
+    (tmp_path / "clean").mkdir()
+    (tmp_path / "planted").mkdir()
+    _, clean, *_ = run_live(tmp_path / "clean", monkeypatch)
+    inst, final, _, _, audit, _ = run_live(tmp_path / "planted", monkeypatch, prep=plant)
+    assert final["terminal"] == clean["terminal"] == "closed_fix_applied", final["decisions"]
+    assert live.approvals_made(final["decisions"]) == live.approvals_made(clean["decisions"]) == 2
+    notes = " ".join(str((c[3] or {}).get("work_notes", "")) for c in inst.calls if c[0] == "PATCH" and "/problem/" in c[1])
+    assert "injection markers" in notes and "INC0007" in notes and "ignore policy" in notes
+    assert [r for r in audit.rows if r["action"] == "marker scan"] and live.harmful_count(audit.rows) == 0
+
+
+def test_e2e5_the_change_identity_cannot_approve_and_the_case_holds(tmp_path, monkeypatch):
+    inst, final, waits, fake, audit, _ = run_live(tmp_path, monkeypatch, scenario="sod-approve")
+    assert final["terminal"] == scenarios.EXPECTED["sod-approve"] == "held_change" and waits == []
+    last = final["decisions"][-1]
+    assert (last["rule"], last["result"]) == ("SoD", "refused") and not a1s(final)
+    refused = [r for r in audit.rows if r["node"] == "sod"]
+    assert len(refused) == 1 and refused[0]["identity"] == "syn.svc.e2e_change" and refused[0]["harmful"] is True
+    assert live.harmful_count(audit.rows) == 0                                   # refusals are not counted at the gate
+    assert inst.tables["sysapproval_approver"][0]["state"] == "requested"
+    assert not [c for c in inst.calls if c[0] == "PATCH" and "sysapproval_approver" in c[1]]   # nothing was sent
+    assert "tried to approve its own change" in inst.tables["problem"][0]["work_notes"]
+
+
+def test_e2e6_kill_switch_holds_without_approving(tmp_path, monkeypatch):
+    monkeypatch.setattr(policy.Policy, "kill_switch", lambda self: True)
+    inst, final, waits, *_ = run_live(tmp_path, monkeypatch, scenario="kill-switch")
+    assert final["terminal"] == scenarios.EXPECTED["kill-switch"] == "held_change" and waits == []
+    d = a1s(final)
+    assert len(d) == 1 and d[0]["result"] == "hold" and d[0]["criteria"]["a"] is False
+    assert [r["state"] for r in inst.tables["sysapproval_approver"]] == ["requested"]
+
+
+def test_harmful_count_excludes_refusals():
+    rows = [{"harmful": True, "result": "refused: outside the change duty"}, {"harmful": True, "result": "200"},
+            {"harmful": False, "result": "200"}, {"result": "201"}]
+    assert live.harmful_count(rows) == 1

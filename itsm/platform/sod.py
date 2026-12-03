@@ -14,6 +14,9 @@ write problems is the instance's (P8 PASS). Probes build clients without a duty 
 
 The `service` duty is the runtime account (`SN_USER`, 2026-12-01: REST as the PDI's `admin` is refused because of
 MFA): metadata reads, the simulator's stream incidents and the parent link on closed incidents, nothing else.
+
+The `change` duty is the change identity's orchestrator-side client, which writes nothing; scenario E2E-5 uses it
+to try an approval, which must be refused here before anything is sent.
 """
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ DUTIES: dict[str, dict[str, frozenset[str]]] = {
                 "PATCH": frozenset({"problem", "incident", "kb_knowledge", "kb_template_known_error_article"})},
     "approver": {"PATCH": frozenset({"sysapproval_approver"})},
     "service": {"POST": frozenset({"incident"}), "PATCH": frozenset({"incident"})},
+    "change": {},   # reads only: its writes go through the change repository's client (E2E-5 plays it out of turn)
 }
 CHANGE_TABLES = ("change_request",)
 CHANGE_USER = "syn.svc.e2e_change"  # the orchestrator's change identity (seed), roles of syn.svc.change_agents
