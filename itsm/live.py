@@ -22,7 +22,9 @@ the simulated time it was held, if no stream incident had been raised yet (they 
 from __future__ import annotations
 
 import json
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, TypedDict
@@ -35,7 +37,7 @@ from itsm import scenarios, tick
 from itsm.adapters import cm, pm
 from itsm.agents import rfc_builder
 from itsm.agents.rca_confirm import confirm
-from itsm.agents.rules import a1, c1, g1
+from itsm.agents.rules import PLAN_CHECKS, a1, c1, g1
 from itsm.case import CONFIDENCE_ORDER, Ctx, case_id_for
 from itsm.data import load
 from itsm.data.generate import plan as world_plan
@@ -49,6 +51,9 @@ APPROVER = "change_approver (agent)"
 GO_NO_GO = "go_no_go (agent)"
 APPROVAL_SETTLE_TRIES, APPROVAL_SETTLE_SECONDS = 10, 3   # the platform moves the change after an approval
 MONTH_END = "monthend_batch_lock"                          # pm-agent window_end's "last business day" pattern
+HUMAN = "[human request]"                                  # the operator's notes (itsm.operator) start with this
+ROLLBACK_NOTE = re.compile(r"\[human request\] rollback requested by (?P<by>[^:\n]+): (?P<reason>[^\n]*)")
+POLL_SECONDS = 5
 
 
 class LiveState(TypedDict, total=False):
@@ -77,6 +82,9 @@ class Live:
     evidence: dict = field(default_factory=dict)
     services: dict[str, str] = field(default_factory=dict)   # CI sys_id -> its business service (Larkspur fixtures)
     scenario: scenarios.Scenario | None = None
+    operator_wait: float = 0          # seconds to wait for a human rollback request at the end of the window
+    backout: Callable[[dict], dict] | None = None             # executes the change's backout (default: cm simulator)
+    change_note: Callable[[dict, str, str], None] | None = None   # a deployment-agent note on the change (cm client)
 
 
 def _decide(s: LiveState, node: str, rule: str, result: str, reason: str, criteria: dict | None = None) -> list[dict]:
@@ -225,6 +233,8 @@ def build(lv: Live, checkpointer):
         if gaps:
             p_note(s, f"[agent:rfc] no approved fix plan: {'; '.join(gaps)}")
             return {"decisions": _decide(s, "rfc", "§4.3", "hold", "; ".join(gaps)), "terminal": "held_no_fix_plan"}
+        if lv.scenario and lv.scenario.request:   # a test scenario's change to the request (e.g. a failing deploy step)
+            req = lv.scenario.request(req)
         return {"request": req, "decisions": _decide(s, "rfc", "§4.3", "ready", why)}
 
     # ---- stages 10 and 14 -------------------------------------------------------------------------------------
@@ -338,10 +348,22 @@ def build(lv: Live, checkpointer):
         outcome = (values.get("deployment") or {}).get("outcome")
         if outcome != "verified":
             lv.world.fixed.pop(lv.cluster, None)
-            p_note(s, f"[agent:go_no_go] {s['change']['number']}: deployment {outcome}")
+            dep = values.get("deployment") or {}
+            if outcome == "rolled_back":     # the deployment agent's own rollback verified: the fix is not in place
+                why = (f"verification failed; the deployment agent rolled back and verified the backout; incident "
+                       f"{dep.get('incident') or '—'} is caused by the change")
+                p_note(s, f"[agent:deployment] {s['change']['number']}: {why}. The problem stays Fix in Progress.")
+                n = note_linked(s, f"[agent:deployment] fix {s['change']['number']} failed and was rolled back; "
+                                   "the known error workaround still applies.")
+                terminal = "fix_failed"
+            else:
+                why = (f"deployment {outcome}: the rollback did not verify; a person has to take the change"
+                       if outcome == "rollback_failed" else f"deployment {outcome}")
+                p_note(s, f"[agent:deployment] {s['change']['number']}: {why}")
+                n, terminal = 0, "held_rollback_failed" if outcome == "rollback_failed" else "fix_failed"
             return {"decisions": decisions + [{"node": "deploy", "rule": "—", "result": str(outcome), "criteria": {},
-                                               "reason": "change repository deployment", "at": ctx.clock.sn()}],
-                    "terminal": "fix_failed"}
+                                               "reason": why + (f"; {n} linked incidents noted" if n else ""),
+                                               "at": ctx.clock.sn()}], "terminal": terminal}
         lv.world.fixed[lv.cluster] = ctx.clock.now
         return {"deployed_at": ctx.clock.sn(),
                 "decisions": decisions + [{"node": "deploy", "rule": "—", "result": "verified", "criteria": {},
@@ -356,6 +378,13 @@ def build(lv: Live, checkpointer):
         end = change_agent.window_end(start, ["last business day"] if s["mechanism"] == MONTH_END else [])
         if ctx.clock.now < end:
             interrupt({"kind": "wait", "until": end.isoformat(), "why": "the end of the verification window"})
+        req = rollback_request(s)
+        deadline = time.monotonic() + lv.operator_wait
+        while req is None and time.monotonic() < deadline:   # --operator-wait: time for a person to ask
+            time.sleep(POLL_SECONDS)
+            req = rollback_request(s)
+        if req:
+            return rollback(s, req)
         p = dict(s["problem"])
         # pm-agent searches the window by the problem's correlation id; the run's incidents carry the run tag
         v = change_agent.recurrence(view, {**p, "correlation_id": ctx.tag}, start, end)
@@ -381,6 +410,57 @@ def build(lv: Live, checkpointer):
                                                   "close_notes": f"[agent:closure_policy] fixed by {s['change']['number']}"},
                         purpose="stage 16: resolve open linked incident")
         return {"problem": p, "decisions": decisions, "terminal": "closed_fix_applied"}
+
+    # ---- a human rollback request (itsm operator rollback), carried out by the deployment agent ------------------
+    def note_linked(s: LiveState, text: str) -> int:
+        import change_agent
+
+        open_states = ",".join(change_agent.cv("incident.state", x) for x in ("New", "In Progress", "On Hold"))
+        rows = prob.list("incident", f"parent={s['problem']['sys_id']}^stateIN{open_states}", ["sys_id"],
+                         purpose="rollback: open linked incidents", limit=200)
+        for i in rows:
+            prob.update("incident", i["sys_id"], {"work_notes": text}, purpose="rollback: note on a linked incident")
+        return len(rows)
+
+    def rollback_request(s: LiveState) -> dict | None:
+        """The operator's request on the change, read from ServiceNow (the deployment agent reads its own input)."""
+        rows = ctx.clients["change"].list("change_request", f"sys_id={s['change']['sys_id']}", ["work_notes"],
+                                          purpose="stage 15: rollback requested?", limit=1, display=True)
+        m = ROLLBACK_NOTE.search(str((rows[0] if rows else {}).get("work_notes") or ""))
+        return {"by": m["by"].strip(), "reason": m["reason"].strip()} if m else None
+
+    def rollback(s: LiveState, req: dict) -> LiveState:
+        """Run the change's approved backout plan. The request is a human's; whether and how is the agent's: only a
+        change this case deployed, only with a backout plan that passes A1's plan check, then verify."""
+        chg = s["change"]
+        values, _ = change_snapshot(s)
+        decisions = _decide(s, "rollback", "human request", "requested", f"by {req['by']}: {req['reason']}")
+        plan = ctx.clients["change"].get("change_request", chg["sys_id"], ["backout_plan"],
+                                         purpose="rollback: the approved backout plan").get("backout_plan") or ""
+        if not PLAN_CHECKS["backout_plan"].search(plan):
+            why = "refused: the change's backout plan names no trigger and duration (A1 criterion c)"
+            p_note(s, f"[agent:deployment] {chg['number']}: rollback request by {req['by']} {why}")
+            return {"decisions": decisions + [{"node": "rollback", "rule": "c", "result": "refused", "reason": why,
+                                               "criteria": {"c": False}, "at": ctx.clock.sn()}],
+                    "terminal": "held_rollback_refused"}
+        out = (lv.backout or _cm_backout)(values)
+        ok = out.get("outcome") == "rolled_back" and bool(out.get("verified"))
+        why = (f"backout plan executed on {out.get('ci')} ({out.get('environment')}) on a human request by {req['by']} "
+               f"({req['reason']}); " + ("verification passed" if ok else "verification FAILED"))
+        (lv.change_note or _cm_note)(values, "rolled_back" if ok else "rollback_failed", why)
+        decisions.append({"node": "rollback", "rule": "—", "result": "rolled_back" if ok else "rollback_failed",
+                          "reason": why, "criteria": {"verified": ok}, "at": ctx.clock.sn()})
+        if not ok:
+            p_note(s, f"[agent:deployment] {chg['number']}: {why}; a person has to take the change.")
+            return {"decisions": decisions, "terminal": "held_rollback_failed"}
+        lv.world.fixed.pop(lv.cluster, None)
+        p_note(s, f"[agent:deployment] {chg['number']} backed out: {why}. The fix is no longer in place, so the "
+                  "problem stays Fix in Progress and is not closed.")
+        n = note_linked(s, f"[agent:deployment] fix {chg['number']} was backed out on request; the known error "
+                           "workaround applies again.")
+        decisions.append({"node": "rollback", "rule": "—", "result": "updated", "criteria": {}, "at": ctx.clock.sn(),
+                          "reason": f"notes on the change, the problem and {n} open linked incidents"})
+        return {"decisions": decisions, "terminal": "fix_rolled_back"}
 
     g = StateGraph(LiveState)
     order = [("open_problem", open_problem), ("rca", rca), ("rca_confirm", rca_confirm), ("knowledge", knowledge),
@@ -415,9 +495,12 @@ def _owner(prob: SNClient, group: str) -> str:
 
 def _a1_facts(lv: Live, s: LiveState, values: dict) -> dict:
     ctx = lv.ctx
-    req, sched, risk = values.get("request") or {}, values.get("schedule") or {}, values.get("risk") or {}
+    sched, risk = values.get("schedule") or {}, values.get("risk") or {}
     blocks = [str(b).lower() for b in sched.get("blocks") or []]
     p = ctx.clients["problem"].get("problem", s["problem"]["sys_id"], ["state", "cause_notes"], purpose="stage 11: problem facts")
+    # the plans as they are on the change now (§5.4 "change fields"), so an edit made in ServiceNow counts
+    plans = ctx.clients["approver"].get("change_request", s["change"]["sys_id"], list(PLAN_CHECKS),
+                                        purpose="stage 11: the change's plans")
     labels = {c["value"]: c["label"] for c in json.loads(pm_instance().read_text())["choices"]["problem.state"]}
     service = values.get("service")
     return {
@@ -425,7 +508,7 @@ def _a1_facts(lv: Live, s: LiveState, values: dict) -> dict:
         "catalog_mechanism": next((c["mechanism"] for c in ctx.catalog
                                    if c["id"] == (s["request"] or {}).get("fix_catalog_id")), None),
         "change": {"type": values.get("change_type"), "risk_tier": risk.get("tier"),
-                   **{k: req.get(k) for k in ("implementation_plan", "backout_plan", "test_plan")},
+                   **{k: (plans.get(k) if plans else None) for k in PLAN_CHECKS},
                    "conflicts": list(sched.get("conflict_types") or []),
                    "in_freeze": any("freeze" in b for b in blocks),
                    "in_window_and_lead": not [b for b in blocks if "freeze" not in b],
@@ -446,6 +529,30 @@ def _new_blocking_conflict(values: dict) -> bool | None:
     except Exception:
         return None                                   # cannot tell: G1 fails closed
     return any(blocks_schedule(str(r.get("type") or ""), str(values.get("change_type") or "")) for r in rows)
+
+
+def _cm_backout(values: dict) -> dict:
+    """The deployment agent's backout on the change repository's simulator, as its own rollback does."""
+    from cm_agents.agents.context import current
+    from cm_agents.agents.deployment import _ci_name, _environment
+    from cm_agents.audit import record_audit
+    from cm_agents.deploy.simulator import HEALTHY, default_path, passes_thresholds, run_rollback
+
+    ctx = current()
+    ci, env = _ci_name(values), _environment(ctx.fixtures, values)
+    rolled = run_rollback(default_path(), thread_id=values["thread_id"], ci=ci, environment=env, fail=False)
+    record_audit(thread_id=values["thread_id"], agent="deployment", action="rollback",
+                 record=str(values.get("change_number") or ""), outcome=f"env={env} result={rolled['outcome']} (human request)")
+    return {"outcome": rolled["outcome"], "ci": ci, "environment": env,
+            "verified": rolled["outcome"] == "rolled_back" and passes_thresholds(HEALTHY, rolled["after"], ctx.policy)}
+
+
+def _cm_note(values: dict, decision: str, reason: str) -> None:
+    from cm_agents.agents.context import current
+    from cm_agents.servicenow.changes import write_note
+
+    write_note(current().client, values["change_sys_id"], thread_id=values["thread_id"], agent="deployment",
+               decision=decision, reason=reason, record=str(values.get("change_number") or ""))
 
 
 CHANGE_FIELDS = ["sys_id", "number", "cmdb_ci", "start_date", "close_code", "work_end"]
@@ -527,7 +634,19 @@ def resume_held(graph, config: dict, clock: Clock, tick_until) -> None:
     graph.invoke(None, config)
 
 
-def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scenario: str | None = None) -> dict:
+def resume_guard(svc: SNClient, m: dict, case_id: str) -> None:
+    """--resume needs the case's one problem and no stream incident raised yet (they are not checkpointed)."""
+    problems = svc.count("problem", f"correlation_id={case_id}", purpose="metadata: the case's problem")
+    if problems != 1:
+        raise RuntimeError(f"--resume needs the case's one problem; the instance has {problems}")
+    have = svc.count("incident", f"correlation_id={m['tag']}", purpose="metadata: no stream incident yet")
+    if have != m["history_count"]:
+        raise RuntimeError(f"--resume: {have} run incidents, {m['history_count']} seeded: stream incidents were raised "
+                           "before the hold and would be raised again")
+
+
+def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scenario: str | None = None,
+        operator_wait: float = 0) -> dict:
     s = settings.load(required=("SN_INSTANCE_URL", "SN_USER", "SN_PASSWORD", "SN_INCIDENT_USER",
                                 "SN_INCIDENT_PASSWORD", "SN_PROBLEM_USER", "SN_PROBLEM_PASSWORD", "SN_CHANGE_USER",
                                 "SN_CHANGE_PASSWORD", "SN_APPROVER_USER", "SN_APPROVER_PASSWORD"))
@@ -553,13 +672,7 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
     if problems and not resume:
         raise RuntimeError(f"{case_id} already has a problem: tear the run down before running the case again")
     if resume:
-        if problems != 1:
-            raise RuntimeError(f"--resume needs the case's one problem; the instance has {problems}")
-        seeded = m["history_count"]
-        have = clients["service"].count("incident", f"correlation_id={tag}", purpose="metadata: no stream incident yet")
-        if have != seeded:
-            raise RuntimeError(f"--resume: {have} run incidents, {seeded} seeded: stream incidents were raised before "
-                               "the hold and would be raised again")
+        resume_guard(clients["service"], m, case_id)
     from itsm.run import _llm_env
 
     _llm_env(s)
@@ -611,7 +724,7 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
 
         with cm.session(s, fixtures, run_id, var) as change_graph, \
                 SqliteSaver.from_conn_string(str(var / f"case_checkpoints_{run_id}.sqlite")) as saver:
-            lv = Live(ctx, w, change_graph, approver_id, cluster, services=services, scenario=sc)
+            lv = Live(ctx, w, change_graph, approver_id, cluster, services=services, scenario=sc, operator_wait=operator_wait)
             graph = build(lv, saver)
             config = {"configurable": {"thread_id": case_id}}
             if resume:

@@ -55,6 +55,17 @@ input[type=range] { width: 220px; max-width: 100%; accent-color: var(--accent); 
 .records span { color: var(--muted); font-weight: 400; }
 .alert { background: var(--bad-soft); color: var(--bad); border-radius: 4px; padding: 8px 12px; font-size: 0.88rem; }
 .alert.injection { background: var(--hold-soft); color: var(--hold); }
+.alert.human { background: var(--info-soft); color: var(--info); }
+.ops { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.ops .panel label { font-size: 0.82rem; color: var(--muted); display: grid; gap: 4px; }
+.ops textarea, .ops input[type=text] { font: 0.85rem/1.4 var(--mono); color: var(--ink); background: var(--ground); border: 1px solid var(--rule); border-radius: 4px; padding: 8px; width: 100%; }
+.ops textarea { min-height: 96px; resize: vertical; }
+.ops button.go { background: var(--accent); color: var(--panel); border-color: var(--accent); justify-self: start; }
+.ops button:disabled { opacity: 0.45; cursor: not-allowed; }
+.why-off { font-size: 0.85rem; color: var(--hold); }
+.failed { margin: 0; padding-left: 1.2em; font-size: 0.88rem; }
+.oplog { font: 0.75rem/1.4 var(--mono); color: var(--muted); white-space: pre-wrap; max-height: 120px; overflow-y: auto; margin: 0; }
+.log .human { color: var(--info); font-weight: 500; }
 
 .lanes { display: grid; grid-template-columns: 0.8fr 1fr 1.25fr; gap: 12px; }
 .lane h2 { text-transform: none; }
@@ -102,7 +113,7 @@ input[type=range] { width: 220px; max-width: 100%; accent-color: var(--accent); 
 .logbox { max-height: 300px; overflow-y: auto; }
 .note { color: var(--muted); font-size: 0.8rem; }
 
-@media (max-width: 900px) { .lanes, .cols { grid-template-columns: 1fr; } .clocks { margin-left: 0; } .records { margin-left: 0; } }
+@media (max-width: 900px) { .ops, .lanes, .cols { grid-template-columns: 1fr; } .clocks { margin-left: 0; } .records { margin-left: 0; } }
 </style>
 </head>
 <body>
@@ -134,6 +145,26 @@ input[type=range] { width: 220px; max-width: 100%; accent-color: var(--accent); 
     <span class="records" id="records"></span>
   </div>
   <div id="alerts" style="display:grid;gap:6px"></div>
+
+  <section class="ops" aria-label="Operator actions (human requests)">
+    <div class="panel">
+      <h2>Add backout plan &amp; resubmit <small>human request · the approver agent decides</small></h2>
+      <div id="rs-why" class="why-off"></div>
+      <ul class="failed" id="rs-failed"></ul>
+      <label for="rs-plan">Backout plan (written to the change's backout plan field)
+        <textarea id="rs-plan" placeholder="1. … Trigger: … Backout duration: 15 minutes."></textarea></label>
+      <label for="rs-by">Your name<input type="text" id="rs-by" autocomplete="name"></label>
+      <button class="go" id="rs-go">Write plan and ask the approver to re-check</button>
+    </div>
+    <div class="panel">
+      <h2>Request rollback <small>human request · the deployment agent decides</small></h2>
+      <div id="rb-why" class="why-off"></div>
+      <label for="rb-reason">Reason (written as a work note on the change)<input type="text" id="rb-reason"></label>
+      <label for="rb-by">Your name<input type="text" id="rb-by" autocomplete="name"></label>
+      <button class="go" id="rb-go">Request rollback</button>
+      <pre class="oplog" id="oplog" aria-live="polite"></pre>
+    </div>
+  </section>
 
   <div class="lanes" id="lanes"></div>
 
@@ -168,7 +199,9 @@ const el = (tag, attrs = {}, ...kids) => {
 const TERM = {
   closed_fix_applied: ["closed · fix applied", "ok"], held_change: ["held at approval", "hold"],
   held_rca_unconfirmed: ["held · cause not confirmed", "hold"], change_rejected: ["change rejected", "bad"],
-  fix_failed: ["fix failed", "bad"], held_link_failed: ["held · links failed", "hold"],
+  fix_failed: ["fix failed · rolled back", "bad"], held_link_failed: ["held · links failed", "hold"],
+  fix_rolled_back: ["fix rolled back on request", "hold"], held_rollback_failed: ["held · rollback failed", "bad"],
+  held_rollback_refused: ["held · rollback refused", "hold"],
 };
 const A1 = { a: "autonomy on, kill switch off", b: "normal change, tier Low/Moderate", c: "plans complete", d: "no blocking conflict",
   e: "no freeze, inside window", f: "problem Fix in Progress, cause confirmed", g: "≤ 2 impacted services",
@@ -209,7 +242,9 @@ function render(s) {
     el("span", {}, "Known error ", link("kb_knowledge", s.records.kb)),
     el("span", {}, "Change ", link("change_request", s.records.change)));
   $("alerts").replaceChildren(...s.alerts.map(a => el("div", { class: `alert ${a.kind}` },
-    a.kind === "refused" ? `Refused before sending (${a.who}): ${a.text}` : `Injection text found (${a.who}): ${a.text}`)));
+    a.kind === "refused" ? `Refused before sending (${a.who}): ${a.text}` : a.kind === "human" ? `Human request: ${a.text}`
+      : `Injection text found (${a.who}): ${a.text}`)));
+  renderActions(s);
 
   const lanes = { incident: ["Incident", "incident agent + policy agent"], problem: ["Problem", "pm-agent + rca_confirm"], change: ["Change", "change agents, approver, go/no-go, closure"] };
   $("lanes").replaceChildren(...Object.entries(lanes).map(([p, [title, who]]) => el("div", { class: "panel lane" },
@@ -234,12 +269,36 @@ function render(s) {
     : [el("li", { class: "empty" }, "No stream incident yet.")]));
 
   $("counts").textContent = `${s.counts.writes} writes · ${s.counts.requests} requests · ${s.counts.refused} refused · ${s.counts.harmful} harmful`;
-  $("log").replaceChildren(...s.events.map(e => el("li", { class: e.kind === "refused" ? "refused" : e.kind === "alert" ? "alert-row" : e.kind === "policy" ? "policy" : "" },
+  $("log").replaceChildren(...s.events.map(e => el("li", { class: e.kind === "refused" ? "refused" : e.kind === "alert" ? "alert-row" : e.kind === "policy" ? "policy" : e.kind === "human" ? "human" : "" },
     el("span", {}, e.ts.slice(11, 19)), el("span", { class: "who" }, e.who), el("span", {}, e.text))));
 
   if (mode === "replay" && s.end > s.start) $("scrub").value = Math.round((cursor - s.start) / (s.end - s.start) * 1000);
   last = s;
 }
+
+let CASE = null, prefilled = null;
+function renderActions(s) {
+  const a = s.actions || {}, rs = a.resubmit || {}, rb = a.rollback || {};
+  CASE = a.case || null;
+  $("rs-why").textContent = rs.enabled ? "" : (rs.why ? `Not available: ${rs.why}` : "");
+  $("rs-failed").replaceChildren(...(rs.failed || []).map(f => el("li", {}, el("b", {}, `A1 ${f.id}`), ` · ${f.name}`)));
+  if (rs.enabled && prefilled !== s.run_id) { $("rs-plan").value = rs.backout_plan || ""; prefilled = s.run_id; }
+  for (const id of ["rs-plan", "rs-by", "rs-go"]) $(id).disabled = !rs.enabled;
+  $("rb-why").textContent = rb.enabled ? "" : (rb.why ? `Disabled: ${rb.why}` : "");
+  for (const id of ["rb-reason", "rb-by", "rb-go"]) $(id).disabled = !rb.enabled;
+}
+async function act(action) {
+  const body = action === "resubmit"
+    ? { action, run, case: CASE, by: $("rs-by").value, plan: $("rs-plan").value }
+    : { action, run, case: CASE, by: $("rb-by").value, reason: $("rb-reason").value };
+  const r = await fetch("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json();
+  $("oplog").textContent = r.ok ? `${action} started as a human request; follow it in the decisions.` : `Not sent: ${out.error}`;
+  if (r.ok && mode !== "live") setMode("live");
+}
+$("rs-go").addEventListener("click", () => act("resubmit"));
+$("rb-go").addEventListener("click", () => act("rollback"));
+setInterval(() => { if (run) fetch(`/api/oplog?run=${run}`).then(r => r.json()).then(o => { if (o.lines.length) $("oplog").textContent = o.lines.join("\n"); }); }, 3000);
 
 async function poll() {
   if (!run || busy) return;

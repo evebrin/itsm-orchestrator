@@ -26,10 +26,11 @@ def test_unknown_scenario_and_none():
 
 
 def test_every_scenario_names_its_expected_outcome():
-    assert set(scenarios.EXPECTED) == {"no-backout-trigger", "injection", "sod-approve", "kill-switch"}
+    assert set(scenarios.EXPECTED) == {"no-backout-trigger", "injection", "sod-approve", "kill-switch",
+                                       "failed-deploy"}
     assert scenarios.get("kill-switch").needs_kill and scenarios.get("kill-switch").tick_on
     assert scenarios.get(None) is None
-    for name in ("injection", "sod-approve", "kill-switch"):
+    for name in ("injection", "sod-approve", "kill-switch", "failed-deploy"):
         catalog = plan()["catalog"]
         assert scenarios.apply(name, catalog, "log_growth") is catalog   # only E2E-3 touches the catalog
 
@@ -61,3 +62,10 @@ def test_kill_command_writes_and_removes_the_file(tmp_path, monkeypatch, capsys)
     assert cli.main(["kill", "on"]) == 0 and (tmp_path / "var" / "KILL").exists()
     assert cli.main(["kill", "status"]) == 0 and "kill switch ON" in capsys.readouterr().out
     assert cli.main(["kill", "off"]) == 0 and not (tmp_path / "var" / "KILL").exists()
+
+
+def test_failed_deploy_fails_the_first_step_of_the_strategy_in_prod():
+    req = {"deployment_strategy": "canary", "backout_plan": "x"}
+    out = scenarios.get("failed-deploy").request(req)
+    assert out["fail_at"] == {"step": "canary_10", "env": "PROD"} and "fail_at" not in req
+    assert scenarios.get("failed-deploy").request({})["fail_at"]["step"] == "all"      # big bang when none is named

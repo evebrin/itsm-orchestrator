@@ -37,6 +37,8 @@ ROLES = {  # END_TO_END_ITSM.md §5.2, one identity per duty
     # itil (403) and silently drops it from the problem identity (itil + problem_coordinator), so admin is added as
     # agreed; the orchestrator holds the account to incident writes in code (sod "service" duty)
     "service": ["itil", "admin"],
+    # a person's requests from the live view (itsm.operator): the backout plan and work notes on a change
+    "operator": ["itil", "sn_change_write"],
 }
 APPROVER_GROUPS = ["Change Management", "CAB Approval"]  # DISCOVERY item 5
 CHANGE_STATES = {"new": "-5", "assess": "-4", "authorize": "-3", "scheduled": "-2"}  # DISCOVERY item 3

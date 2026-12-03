@@ -17,6 +17,9 @@
     python -m itsm sod-check --run-id 20261120-0256        # who created the run's changes (read-only)
     python -m itsm kill on|off|status                      # the kill switch (var/KILL): no approvals, incidents go on
     python -m itsm watch [--port 8765]                     # live view of a run (and replay), on this machine only
+    python -m itsm run ... --live --operator-wait 120      # at the window's end, wait 2 minutes for a rollback request
+    python -m itsm operator resubmit --run-id <id> --case planted-a --by NAME < plan.txt   # human requests
+    python -m itsm operator rollback --run-id <id> --case planted-a --by NAME --reason TEXT
 """
 from __future__ import annotations
 
@@ -144,7 +147,7 @@ def cmd_run(a: argparse.Namespace) -> int:
     if a.live:
         from itsm import live
 
-        out = live.run(a.run_id, a.case, resume=a.resume, scenario=a.scenario)
+        out = live.run(a.run_id, a.case, resume=a.resume, scenario=a.scenario, operator_wait=a.operator_wait)
         if out.get("error"):
             print(f"{out['case']}: {out['error']}")
             return 1
@@ -181,6 +184,25 @@ def cmd_sod_check(a: argparse.Namespace) -> int:
     print(f"RESULT: {'SOD OK' if not findings else f'{len(findings)} SOD FINDINGS'} "
           f"(every change of the run must be created by {sod.CHANGE_USER})")
     return 0 if not findings else 1
+
+
+def cmd_operator(a: argparse.Namespace) -> int:
+    from itsm import operator
+
+    try:
+        if a.action == "resubmit":
+            out = operator.resubmit(a.run_id, a.case, sys.stdin.read(), a.by)
+            print(f"human request written; the approver agent re-checked: RESULT {out.get('terminal')}")
+            for d in (out.get("decisions") or [])[-4:]:
+                print(f"  {d['node']:13} {d['rule']:5} {d['result']}: {d['reason'][:110]}")
+            return 0
+        out = operator.request_rollback(a.run_id, a.case, a.reason, a.by)
+        print(f"rollback requested on {out['change']} by {out['requested_by']}; the deployment agent decides at the "
+              "end of the verification window")
+        return 0
+    except operator.OperatorError as e:
+        print(f"not done: {e}")
+        return 2
 
 
 def cmd_kill(a: argparse.Namespace) -> int:
@@ -229,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--run-id", required=True)
     s.add_argument("--dry-run", action="store_true", help="print what would be loaded; send nothing")
     s.add_argument("--check", action="store_true", help="check a loaded run against its manifest")
-    s.add_argument("--add-identity", choices=["incident", "problem", "change"], help="add one identity to a seeded run")
+    s.add_argument("--add-identity", choices=["incident", "problem", "change", "operator"], help="add one identity to a seeded run")
     t = sub.add_parser("teardown", help="delete a run's records and identities (admin)")
     t.add_argument("--run-id", required=True)
     t.add_argument("--state-api", action="store_true", help="also remove pm-agent's state API (shared by every run)")
@@ -239,17 +261,25 @@ def main(argv: list[str] | None = None) -> int:
     r2.add_argument("--dry-run", action="store_true", help="read the instance, plan every write, send none")
     r2.add_argument("--live", action="store_true", help="phase 4: send the writes (one case, the shared PDI)")
     r2.add_argument("--resume", action="store_true", help="with --live: continue a case held at the approval step")
-    r2.add_argument("--scenario", choices=["no-backout-trigger", "injection", "sod-approve", "kill-switch"],
+    r2.add_argument("--operator-wait", type=float, default=0, metavar="SECONDS",
+                    help="with --live: at the end of the verification window, wait this long for a rollback request")
+    r2.add_argument("--scenario", choices=["no-backout-trigger", "injection", "sod-approve", "kill-switch", "failed-deploy"],
                     help="with --live: an E2E scenario (itsm.scenarios)")
     c = sub.add_parser("sod-check", help="separation of duties: who created the run's changes (read-only, admin)")
     c.add_argument("--run-id", required=True)
+    o = sub.add_parser("operator", help="a person's request from the live view (logged as human; the agents decide)")
+    o.add_argument("action", choices=["resubmit", "rollback"])
+    o.add_argument("--run-id", required=True)
+    o.add_argument("--case", required=True, choices=["planted-a", "planted-b", "planted-c", "planted-d", "decoy"])
+    o.add_argument("--by", required=True, help="who is asking")
+    o.add_argument("--reason", default="", help="rollback: why")
     k = sub.add_parser("kill", help="the kill switch: no approvals while on; incidents continue")
     k.add_argument("state", choices=["on", "off", "status"])
     w = sub.add_parser("watch", help="live view of a run in the browser (reads var/, writes nothing)")
     w.add_argument("--port", type=int, default=8765)
     a = ap.parse_args(argv)
     return {"probe": cmd_probe, "replay-r1": cmd_replay, "seed": cmd_seed, "teardown": cmd_teardown,
-            "run": cmd_run, "sod-check": cmd_sod_check, "kill": cmd_kill, "watch": cmd_watch}[a.cmd](a)
+            "run": cmd_run, "sod-check": cmd_sod_check, "kill": cmd_kill, "watch": cmd_watch, "operator": cmd_operator}[a.cmd](a)
 
 
 if __name__ == "__main__":

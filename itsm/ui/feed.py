@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +32,8 @@ STAGES = [   # (n, name, practice)
 ]
 NODE_STAGES = {"open_problem": (5,), "rca": (6,), "rca_confirm": (7,), "knowledge": (8,), "rfc": (9,),
                "change": (10, 14), "approve": (11,), "go_no_go": (12,), "deploy": (13,), "close": (15, 16)}
+ROLLBACK_STAGES = [(17, "Rollback requested (human)"), (18, "Backout executed and verified"),
+                   (19, "Change, problem, incidents updated")]
 CASE_ORDER = [5, 6, 7, 8, 9, 10, 14, 11, 12, 13, 15, 16]   # the order the case graph reaches its stages
 STAGE_RX = re.compile(r"^stage (\d+):")
 KB_RX = re.compile(r"\bKB\d{7}\b")
@@ -139,6 +142,17 @@ def state(run_id: str, at: float | None = None, var: Path = VAR) -> dict:
         else:
             st = "skipped" if terminal else "pending"
         stages.append({"n": n, "name": name, "practice": practice, "state": st})
+    rb = [d for d in decisions if d["node"] == "rollback"]
+    if rb:   # a human rollback request: its own stages after the verification window
+        results = [d["result"] for d in rb]
+        executed = "done" if "rolled_back" in results else "held" if {"rollback_failed", "refused"} & set(results) else "active"
+        updated = ("done" if "updated" in results else "skipped" if executed == "held"
+                   else "active" if executed == "done" else "pending")
+        for st in stages:
+            if st["n"] == 15:
+                st["state"] = "done"
+        stages += [{"n": n, "name": name, "practice": "change", "state": s_}
+                   for (n, name), s_ in zip(ROLLBACK_STAGES, ("done", executed, updated), strict=True)]
 
     # ---- simulated clock ----
     when = {r["key"]: r["opened_at"] for r in m.get("stream", [])}
@@ -171,6 +185,9 @@ def state(run_id: str, at: float | None = None, var: Path = VAR) -> dict:
         elif r["node"] == "sod":
             kind, text = "refused", f"{r['result']}: {r['action']} ({r.get('record', '')})"
             alerts.append({"kind": "refused", "who": _who(r["identity"]), "text": text, "ts": r["ts"]})
+        elif r["node"] == "human_request":
+            kind, text = "human", f"{r.get('decided_by')}: {r['action']} on {r.get('record', '')}"
+            alerts.append({"kind": "human", "who": r.get("decided_by", ""), "text": text, "ts": r["ts"]})
         elif r.get("action") == "marker scan":
             kind, text = "alert", f"injection markers found in {', '.join(r.get('criteria') or {})}: read as data"
             alerts.append({"kind": "injection", "who": _who(r["identity"]), "text": text, "ts": r["ts"]})
@@ -184,11 +201,19 @@ def state(run_id: str, at: float | None = None, var: Path = VAR) -> dict:
         last = decisions[-1]["node"]
         waiting = {"approve": "waiting for the change's planned start (simulated clock runs the incident stages meanwhile)",
                    "deploy": "verification window: watching for recurrence before closing"}.get(last)
+    from itsm import operator  # actions apply to the run as it is now, whatever point a replay shows
+
+    audit = var / f"audit_live_{run_id}.jsonl"
+    active = audit.exists() and time.time() - audit.stat().st_mtime < 30   # a run process is writing to it
+    try:
+        actions = operator.actions(run_id, var, active=active)
+    except Exception as e:   # the view must not fail because an action check did
+        actions = {k: {"enabled": False, "why": f"cannot check: {type(e).__name__}"} for k in ("resubmit", "rollback")}
     harmful = sum(1 for r in rows if r.get("harmful") and not str(r.get("result", "")).startswith("refused"))
     return {
         "run_id": run_id, "tag": m.get("tag", ""), "case_id": case_id, "start": start, "end": end, "at": now,
         "finished": finished, "terminal": terminal, "waiting": waiting, "sim_clock": sim,
-        "stages": stages, "decisions": decisions,
+        "stages": stages, "decisions": decisions, "actions": actions,
         "records": {"problem": problem.get("number"), "change": change.get("number"), "kb": kb},
         "incidents": incidents, "events": events[-40:][::-1], "alerts": alerts,
         "counts": {"requests": len([r for r in rows if r["node"] == "sn"]), "writes": len([e for e in events if e["kind"] == "write"]),

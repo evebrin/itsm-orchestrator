@@ -29,6 +29,7 @@ DUTIES: dict[str, dict[str, frozenset[str]]] = {
                 "PATCH": frozenset({"problem", "incident", "kb_knowledge", "kb_template_known_error_article"})},
     "approver": {"PATCH": frozenset({"sysapproval_approver"})},
     "service": {"POST": frozenset({"incident"}), "PATCH": frozenset({"incident"})},
+    "operator": {"PATCH": frozenset({"change_request"})},   # human requests: itsm.operator limits it to two fields
     "change": {},   # reads only: its writes go through the change repository's client (E2E-5 plays it out of turn)
 }
 CHANGE_TABLES = ("change_request",)

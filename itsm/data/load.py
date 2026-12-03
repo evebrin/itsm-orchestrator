@@ -35,7 +35,7 @@ LARKSPUR_GROUPS = ("SYN Fulfillment DevOps", "SYN Payments DevOps", "SYN Platfor
 
 RUN_ID = re.compile(r"^\d{8}-\d{4}$")
 USER_PREFIX = "syn.svc.e2e_"
-DUTIES = ("incident", "problem", "change", "approver", "service")
+DUTIES = ("incident", "problem", "change", "approver", "service", "operator")
 ENV_KEYS = {d: (f"SN_{d.upper()}_USER", f"SN_{d.upper()}_PASSWORD") for d in DUTIES}
 ENV_KEYS["service"] = ("SN_USER", "SN_PASSWORD")   # the runtime service account (itsm run), not an agent
 CLOSE_LABELS = {"planted": "Workaround provided", "other": "Solution provided"}  # P12 read these labels

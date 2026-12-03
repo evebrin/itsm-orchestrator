@@ -4,6 +4,7 @@ Checks the wiring a live run depends on before it touches the shared PDI: proble
 state API, the approver approves only its own rows and only after A1, go/no-go waits for the planned start,
 closure waits for the window, and no identity writes outside its duty."""
 import json
+import sys
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -23,6 +24,7 @@ from tests.unit.fake_instance import FakeInstance
 from tests.unit.fakes import FakeResp
 
 PDI = "https://dev000001.service-now.com"
+PLANS = ("implementation_plan", "backout_plan", "test_plan")
 TAG = "SYN-E2E-20261120-0256"
 CASE = f"{TAG}-P01"
 T0 = datetime(2026, 10, 27, 5, tzinfo=UTC)
@@ -83,6 +85,8 @@ class FakeChange:
 
     def __init__(self, inst):
         self.inst, self.at, self.resumes, self.deaf = inst, None, [], False
+        self.outcome = "verified"   # what the deployment agent reports: verified | rolled_back | rollback_failed
+        self.after_deploy = {}      # fields changed on the change once it is deployed (a person's later edit)
         self.row_for = "appr1"   # whose Assess approval row the platform makes (the group's members)
         self.values = {}
 
@@ -100,16 +104,18 @@ class FakeChange:
                             {"sys_id": "ap2", "sysapproval": "chg1", "approver": "appr1", "state": "requested", "step": "authorize"})
             elif self.at == "go":
                 self.at = None
-                self.values["deployment"] = {"outcome": "verified"}
-                next(r for r in self.inst.tables["change_request"] if r["sys_id"] == "chg1").update(state="3", close_code="successful")
+                self.values["deployment"] = {"outcome": self.outcome, "incident": "INC0099001" if self.outcome != "verified" else ""}
+                row = next(r for r in self.inst.tables["change_request"] if r["sys_id"] == "chg1")
+                row.update(state="3", close_code="successful" if self.outcome == "verified" else "unsuccessful", **self.after_deploy)
             return
         start = T0 + timedelta(days=2)
         self.inst.tables.setdefault("change_request", []).append({"sys_id": "chg1", "number": "CHG0040001",
                                                                   "correlation_id": CASE, "sys_created_by": "syn.svc.e2e_change",
-                                                                  "cmdb_ci": "ci1", "start_date": start.strftime("%Y-%m-%d %H:%M:%S")})
+                                                                  "cmdb_ci": "ci1", "start_date": start.strftime("%Y-%m-%d %H:%M:%S"),
+                                                                  **{k: arg["request"][k] for k in PLANS}})
         self.inst.tables.setdefault("sysapproval_approver", []).append(
             {"sys_id": "ap1", "sysapproval": "chg1", "approver": self.row_for, "state": "requested", "step": "assess"})
-        self.values = {"change_sys_id": "chg1", "change_number": "CHG0040001", "change_type": "normal",
+        self.values = {"change_sys_id": "chg1", "change_number": "CHG0040001", "change_type": "normal", "thread_id": CASE,
                        "request": arg["request"], "risk": {"tier": "low"}, "service": "SYN Order Fulfillment",
                        "impacted_service_names": ["SYN Order Fulfillment"],
                        "schedule": {"start": start.strftime("%Y-%m-%d %H:%M:%S"),
@@ -161,7 +167,7 @@ def setup(tmp_path, monkeypatch, tier="low"):
 
 
 def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False, then_resume=False, row_for="appr1",
-             scenario=None, prep=None):
+             scenario=None, prep=None, outcome="verified", after_deploy=None, backout=None):
     inst, clients, incs, audit = setup(tmp_path, monkeypatch)
     inst.linkers = linkers
     if prep:
@@ -190,6 +196,8 @@ def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False
         fake = FakeChange(inst)
         fake.deaf = deaf
         fake.row_for = row_for
+        fake.outcome = outcome
+        fake.after_deploy = after_deploy or {}
         if tier != "low":
             orig = fake.invoke
 
@@ -200,7 +208,10 @@ def run_live(tmp_path, monkeypatch, tier="low", linkers=("service",), deaf=False
         monkeypatch.setattr(live, "APPROVAL_SETTLE_SECONDS", 0)
         monkeypatch.setattr(live, "_new_blocking_conflict", lambda values: False)   # needs a change session
         lv = live.Live(ctx, w, fake, "appr1", "a", services={"ci1": "SYN Order Fulfillment", "ci2": "SYN Payments"},
-                       scenario=scenarios.get(scenario))
+                       scenario=scenarios.get(scenario), backout=backout,
+                       change_note=lambda values, decision, reason: notes.append((decision, reason)))
+        notes = []
+        lv.cm_notes = notes
         graph = live.build(lv, MemorySaver())
         cand = {"id": "C1", "title": "Recurring database incidents on syn-ful-db-prd-01", "where": "syn-ful-db-prd-01",
                 "incident_count": len(incs), "peak_14d": 8, "confidence": "High", "cmdb_ci": "ci1", "incidents": incs,
@@ -413,3 +424,90 @@ def test_harmful_count_excludes_refusals():
     rows = [{"harmful": True, "result": "refused: outside the change duty"}, {"harmful": True, "result": "200"},
             {"harmful": False, "result": "200"}, {"result": "201"}]
     assert live.harmful_count(rows) == 1
+
+
+# ---- operator actions: a fixed backout plan, rollbacks -----------------------------------------------------------
+
+def test_a1_reads_the_plans_from_servicenow_so_a_fixed_backout_plan_is_approved_on_resume(tmp_path, monkeypatch):
+    """E2E-3's hold, then a person writes a complete backout plan on the change; the approver re-checks A1."""
+    fixed = "1. Restore the previous config. Trigger: error rate above 2%. Backout duration: 15 minutes."
+
+    def fix_then_resume(graph, config, clock, tick_until):
+        row = next(r for r in inst_ref[0].tables["change_request"] if r["sys_id"] == "chg1")
+        assert "Trigger:" not in row["backout_plan"]            # the catalog's plan, without its trigger, reached the change
+        row["backout_plan"] = fixed                              # what itsm operator resubmit writes
+        return real(graph, config, clock, tick_until)
+    real, inst_ref = live.resume_held, []
+    orig_setup = setup
+
+    def setup_capture(*a, **k):
+        out = orig_setup(*a, **k)
+        inst_ref.append(out[0])
+        return out
+    monkeypatch.setattr(sys.modules[__name__], "setup", setup_capture)
+    monkeypatch.setattr(live, "resume_held", fix_then_resume)
+    inst, final, waits, fake, audit, lv = run_live(tmp_path, monkeypatch, scenario="no-backout-trigger", then_resume=True)
+    assert lv.held["terminal"] == "held_change" and "c: false" in lv.held["decisions"][-1]["reason"]
+    assert final["terminal"] == "closed_fix_applied", final["decisions"]
+    a1 = [d for d in final["decisions"] if d["rule"] == "A1"]
+    assert [d["result"] for d in a1] == ["hold", "approve", "approve"] and a1[1]["criteria"]["c"] is True
+
+
+def test_a_failed_deployment_rolled_back_by_the_agent_ends_fix_failed_with_notes(tmp_path, monkeypatch):
+    def open_one(inst):
+        inst.tables["incident"][7]["state"] = "2"
+    inst, final, *_ , lv = run_live(tmp_path, monkeypatch, outcome="rolled_back", prep=open_one)
+    assert final["terminal"] == "fix_failed"
+    d = final["decisions"][-1]
+    assert (d["node"], d["result"]) == ("deploy", "rolled_back") and "INC0099001" in d["reason"] and "1 linked" in d["reason"]
+    assert "rolled back" in inst.tables["incident"][7]["work_notes"]
+    assert inst.tables["problem"][0]["state"] == PROBLEM_STATE["Fix in Progress"] and "a" not in lv.world.fixed
+
+
+def test_a_rollback_that_does_not_verify_is_held_for_a_person(tmp_path, monkeypatch):
+    _, final, *_ = run_live(tmp_path, monkeypatch, outcome="rollback_failed")
+    assert final["terminal"] == "held_rollback_failed" and "a person has to take the change" in final["decisions"][-1]["reason"]
+
+
+ROLLBACK_ASK = "[human request] rollback requested by Ana Ruiz: error rate up after the change"
+
+
+def ok_backout(values):
+    return {"outcome": "rolled_back", "verified": True, "ci": "syn-ful-db-prd-01", "environment": "PROD"}
+
+
+def test_a_human_rollback_request_is_carried_out_by_the_deployment_agent(tmp_path, monkeypatch):
+    def open_one(inst):
+        inst.tables["incident"][7]["state"] = "2"
+    calls = []
+    inst, final, waits, fake, audit, lv = run_live(
+        tmp_path, monkeypatch, prep=open_one, after_deploy={"work_notes": ROLLBACK_ASK},
+        backout=lambda v: calls.append(v["thread_id"]) or ok_backout(v))
+    assert final["terminal"] == "fix_rolled_back", final["decisions"]
+    rb = [d for d in final["decisions"] if d["node"] == "rollback"]
+    assert [(d["rule"], d["result"]) for d in rb] == [("human request", "requested"), ("—", "rolled_back"), ("—", "updated")]
+    assert "Ana Ruiz" in rb[0]["reason"] and calls == [CASE]
+    assert lv.cm_notes[0][0] == "rolled_back" and "human request by Ana Ruiz" in lv.cm_notes[0][1]
+    assert "backed out" in inst.tables["problem"][0]["work_notes"] and "backed out" in inst.tables["incident"][7]["work_notes"]
+    assert inst.tables["problem"][0]["state"] == PROBLEM_STATE["Fix in Progress"]          # not closed: the fix is gone
+    assert not [d for d in final["decisions"] if d["rule"] == "C1"] and "a" not in lv.world.fixed
+
+
+def test_a_rollback_request_is_refused_when_the_backout_plan_is_incomplete(tmp_path, monkeypatch):
+    calls = []
+    _, final, *_ = run_live(tmp_path, monkeypatch, after_deploy={"work_notes": ROLLBACK_ASK, "backout_plan": "undo it"},
+                            backout=lambda v: calls.append(1) or ok_backout(v))
+    assert final["terminal"] == "held_rollback_refused" and calls == []                  # nothing was executed
+    assert final["decisions"][-1]["result"] == "refused" and "criterion c" in final["decisions"][-1]["reason"]
+
+
+def test_a_requested_rollback_that_does_not_verify_is_held(tmp_path, monkeypatch):
+    _, final, *_ = run_live(tmp_path, monkeypatch, after_deploy={"work_notes": ROLLBACK_ASK},
+                            backout=lambda v: {**ok_backout(v), "verified": False})
+    assert final["terminal"] == "held_rollback_failed" and final["decisions"][-1]["result"] == "rollback_failed"
+
+
+def test_without_a_request_the_window_closes_as_before(tmp_path, monkeypatch):
+    calls = []
+    _, final, *_ = run_live(tmp_path, monkeypatch, backout=lambda v: calls.append(1) or ok_backout(v))
+    assert final["terminal"] == "closed_fix_applied" and calls == []
