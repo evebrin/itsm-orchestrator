@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Larkspur Live</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600;700&display=swap">
+<style>
+/* Layout: an operations console. Controls and clocks across the top, the 16 stages as three lanes, then decisions beside the incident stream. */
+:root {
+  --ground: #f3f4f1; --panel: #ffffff; --ink: #1d2420; --muted: #5d6862; --rule: #d7dbd5;
+  --accent: #b5621b; --accent-soft: #f6e6d6;
+  --ok: #2f7d4f; --ok-soft: #dcefe2; --hold: #9a6a00; --hold-soft: #f6ecd0;
+  --bad: #b23a3a; --bad-soft: #f6dcdc; --info: #3d5a80; --info-soft: #e0e7f1;
+  --display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --ground: #151917; --panel: #1d2320; --ink: #e6ebe7; --muted: #9aa69f; --rule: #2f3833;
+    --accent: #e39a52; --accent-soft: #3a2a1b; --ok: #6cc48f; --ok-soft: #1c3426; --hold: #e0b54e; --hold-soft: #362d14;
+    --bad: #e57d7d; --bad-soft: #3b1f1f; --info: #8fb0d9; --info-soft: #1f2a3a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 14px/1.5 var(--body); padding: 0 20px 48px; }
+.wrap { max-width: 1240px; margin: 0 auto; display: grid; gap: 18px; }
+h1, h2 { font-family: var(--display); margin: 0; }
+h1 { font-size: 1.7rem; font-weight: 700; }
+h2 { font-size: 1.05rem; font-weight: 600; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+h2 small { font: 400 0.75rem var(--mono); color: var(--muted); }
+.mono { font-family: var(--mono); }
+.panel { background: var(--panel); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; display: grid; gap: 10px; align-content: start; min-width: 0; }
+
+.top { position: sticky; top: 0; z-index: 2; background: var(--ground); padding-block: 14px 10px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; border-bottom: 1px solid var(--rule); }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+select, button { font: 500 0.85rem var(--body); color: var(--ink); background: var(--panel); border: 1px solid var(--rule); border-radius: 4px; padding: 6px 10px; cursor: pointer; }
+button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); box-shadow: inset 0 -2px 0 var(--accent); }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+input[type=range] { width: 220px; max-width: 100%; accent-color: var(--accent); }
+.clocks { display: flex; gap: 22px; margin-left: auto; }
+.clock span { display: block; font: 400 0.68rem var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+.clock b { font: 500 1.15rem var(--mono); font-variant-numeric: tabular-nums; }
+
+.banner { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; }
+.pill { font: 600 0.78rem/1 var(--mono); padding: 6px 10px; border-radius: 99px; background: var(--info-soft); color: var(--info); }
+.pill.ok { background: var(--ok-soft); color: var(--ok); } .pill.hold { background: var(--hold-soft); color: var(--hold); }
+.pill.bad { background: var(--bad-soft); color: var(--bad); } .pill.live { background: var(--accent-soft); color: var(--accent); }
+.wait { color: var(--muted); }
+.records { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-left: auto; font: 500 0.9rem var(--mono); }
+.records a { color: var(--accent); }
+.records span { color: var(--muted); font-weight: 400; }
+.alert { background: var(--bad-soft); color: var(--bad); border-radius: 4px; padding: 8px 12px; font-size: 0.88rem; }
+.alert.injection { background: var(--hold-soft); color: var(--hold); }
+
+.lanes { display: grid; grid-template-columns: 0.8fr 1fr 1.25fr; gap: 12px; }
+.lane h2 { text-transform: none; }
+.stage { display: grid; grid-template-columns: 1.6em 2em 1fr; align-items: center; gap: 6px; padding: 5px 0; border-top: 1px solid var(--rule); font-size: 0.9rem; }
+.stage:first-of-type { border-top: 0; }
+.stage .n { font: 500 0.75rem var(--mono); color: var(--muted); }
+.dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid var(--rule); display: grid; place-items: center; font-size: 9px; line-height: 1; }
+.s-done .dot { background: var(--ok); border-color: var(--ok); color: var(--panel); }
+.s-done .dot::after { content: "✓"; }
+.s-active .dot, .s-running .dot { border-color: var(--accent); background: var(--accent-soft); }
+.s-active { font-weight: 600; color: var(--accent); }
+.s-held .dot { background: var(--hold); border-color: var(--hold); color: var(--panel); }
+.s-held .dot::after { content: "!"; font-weight: 700; }
+.s-held { color: var(--hold); font-weight: 600; }
+.s-skipped { color: var(--muted); opacity: 0.55; }
+@media (prefers-reduced-motion: no-preference) {
+  .s-active .dot, .s-running .dot { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { box-shadow: 0 0 0 5px var(--accent-soft); } }
+}
+
+.cols { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 12px; }
+.decisions { list-style: none; margin: 0; padding: 0; display: grid; }
+.decisions li { display: grid; grid-template-columns: 8.5em 1fr; gap: 10px; padding: 9px 0; border-top: 1px solid var(--rule); }
+.decisions li:first-child { border-top: 0; }
+.decisions li.new { animation: flash 1.6s ease-out; }
+@keyframes flash { from { background: var(--accent-soft); } to { background: transparent; } }
+.dn { font: 500 0.8rem var(--mono); } .dn small { display: block; color: var(--muted); font-weight: 400; }
+.res { font: 600 0.72rem var(--mono); text-transform: uppercase; letter-spacing: 0.05em; }
+.res.ok { color: var(--ok); } .res.hold { color: var(--hold); } .res.bad { color: var(--bad); } .res.info { color: var(--info); }
+.crit { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
+.c { font: 500 0.7rem/1 var(--mono); padding: 3px 5px; border-radius: 3px; }
+.c.t { background: var(--ok-soft); color: var(--ok); } .c.f { background: var(--bad-soft); color: var(--bad); } .c.u { background: var(--hold-soft); color: var(--hold); }
+.empty { color: var(--muted); font-size: 0.88rem; }
+
+.counters { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.counter { display: grid; gap: 0; }
+.counter b { font: 500 1.5rem var(--mono); font-variant-numeric: tabular-nums; }
+.counter span { font: 400 0.68rem var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; }
+.incs, .log { list-style: none; margin: 0; padding: 0; font-size: 0.82rem; }
+.incs li, .log li { display: grid; grid-template-columns: 6.6em 1fr; gap: 8px; padding: 4px 0; border-top: 1px solid var(--rule); }
+.incs a { color: var(--accent); font-family: var(--mono); }
+.log li { grid-template-columns: 4.6em 5.6em 1fr; font-family: var(--mono); font-size: 0.75rem; }
+.log .who { color: var(--muted); }
+.log .refused { color: var(--bad); } .log .alert-row { color: var(--hold); } .log .policy { color: var(--ok); }
+.logbox { max-height: 300px; overflow-y: auto; }
+.note { color: var(--muted); font-size: 0.8rem; }
+
+@media (max-width: 900px) { .lanes, .cols { grid-template-columns: 1fr; } .clocks { margin-left: 0; } .records { margin-left: 0; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>Larkspur Live</h1>
+    <div class="controls">
+      <label for="run" class="note">Run</label>
+      <select id="run"></select>
+      <button id="mode-live" aria-pressed="false">Live</button>
+      <button id="mode-replay" aria-pressed="false">Replay</button>
+      <span id="replay-ctl" class="controls" hidden>
+        <button id="play" aria-label="Play or pause">Pause</button>
+        <button class="speed" data-speed="5">5×</button>
+        <button class="speed" data-speed="15" aria-pressed="true">15×</button>
+        <button class="speed" data-speed="60">60×</button>
+        <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Replay position">
+      </span>
+    </div>
+    <div class="clocks">
+      <div class="clock"><span>Simulated time</span><b id="sim">—</b></div>
+      <div class="clock"><span>Run time</span><b id="wall">—</b></div>
+    </div>
+  </div>
+
+  <div class="banner">
+    <span class="pill" id="status">loading</span>
+    <span class="wait" id="wait"></span>
+    <span class="records" id="records"></span>
+  </div>
+  <div id="alerts" style="display:grid;gap:6px"></div>
+
+  <div class="lanes" id="lanes"></div>
+
+  <div class="cols">
+    <div class="panel">
+      <h2>Agent decisions <small>newest first</small></h2>
+      <ol class="decisions" id="decisions"></ol>
+    </div>
+    <div style="display:grid;gap:12px;align-content:start;min-width:0">
+      <div class="panel">
+        <h2>Incident stream <small>stages 1–4, never wait for the case</small></h2>
+        <div class="counters" id="counters"></div>
+        <ul class="incs" id="incs"></ul>
+      </div>
+      <div class="panel">
+        <h2>Activity <small id="counts"></small></h2>
+        <div class="logbox"><ul class="log" id="log"></ul></div>
+      </div>
+    </div>
+  </div>
+  <p class="note">Reads this machine's run files (var/) about once a second. Writes nothing. Record links open the record on the instance; you need to be signed in there.</p>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k === "class" ? n.className = v : n.setAttribute(k, v);
+  for (const k of kids.flat()) if (k !== null && k !== undefined && k !== "") n.append(k instanceof Node ? k : document.createTextNode(k));
+  return n;
+};
+const TERM = {
+  closed_fix_applied: ["closed · fix applied", "ok"], held_change: ["held at approval", "hold"],
+  held_rca_unconfirmed: ["held · cause not confirmed", "hold"], change_rejected: ["change rejected", "bad"],
+  fix_failed: ["fix failed", "bad"], held_link_failed: ["held · links failed", "hold"],
+};
+const A1 = { a: "autonomy on, kill switch off", b: "normal change, tier Low/Moderate", c: "plans complete", d: "no blocking conflict",
+  e: "no freeze, inside window", f: "problem Fix in Progress, cause confirmed", g: "≤ 2 impacted services",
+  h: "caps not reached, breaker closed", i: "fix matches the confirmed cause" };
+const resClass = r => ["approve", "go", "close", "confirmed", "verified", "published", "open", "ready", "raised", "analysed"].includes(r) ? "ok"
+  : ["reject", "refused", "fix_failed"].includes(r) ? "bad" : ["hold", "held", "no-go", "draft"].includes(r) ? "hold" : "info";
+
+let RUNS = [], LINKS = "", mode = "replay", run = null, cursor = 0, speed = 15, playing = true, last = null, seen = 0, busy = false;
+
+const link = (table, num) => LINKS && num
+  ? el("a", { href: `${LINKS}/nav_to.do?uri=${encodeURIComponent(`${table}.do?sysparm_query=number=${num}`)}`, target: "_blank", rel: "noopener" }, num)
+  : (num || "—");
+
+function chips(criteria) {
+  const out = [];
+  for (const [k, v] of Object.entries(criteria || {})) {
+    if (k === "dropped_citations") continue;
+    let s;
+    if (k === "injection_markers") s = v.length ? "f" : "t";
+    else if (k.endsWith("_category")) s = v && v !== "LLM unavailable" ? "t" : "u";
+    else s = v === true ? "t" : v === false ? "f" : "u";
+    const text = k === "injection_markers" ? (v.length ? `injection: ${v.join(", ")}` : "no injection markers") : A1[k] ? `${k} ${s === "t" ? "✓" : s === "f" ? "✗" : "?"}` : (k.endsWith("_category") ? `${k.replace("_category", "")}: ${v ?? "none"}` : k.replaceAll("_", " "));
+    out.push(el("span", { class: `c ${s}`, title: A1[k] || k }, text));
+  }
+  return out.length ? el("div", { class: "crit" }, out) : null;
+}
+
+function render(s) {
+  const fmt = t => new Date(t * 1000).toISOString().slice(11, 19);
+  $("sim").textContent = s.sim_clock ? s.sim_clock.slice(0, 16) : "—";
+  $("wall").textContent = s.start ? `${fmt(s.at)} · +${Math.max(0, Math.round(s.at - s.start))}s` : "—";
+  const [tl, tc] = s.terminal ? (TERM[s.terminal] || [s.terminal, "info"]) : (s.finished ? ["finished", "info"] : ["running", "live"]);
+  $("status").className = `pill ${tc}`;
+  $("status").textContent = tl;
+  $("wait").textContent = s.waiting || (s.case_id ? s.case_id : "");
+  $("records").replaceChildren(
+    el("span", {}, "Problem ", link("problem", s.records.problem)),
+    el("span", {}, "Known error ", link("kb_knowledge", s.records.kb)),
+    el("span", {}, "Change ", link("change_request", s.records.change)));
+  $("alerts").replaceChildren(...s.alerts.map(a => el("div", { class: `alert ${a.kind}` },
+    a.kind === "refused" ? `Refused before sending (${a.who}): ${a.text}` : `Injection text found (${a.who}): ${a.text}`)));
+
+  const lanes = { incident: ["Incident", "incident agent + policy agent"], problem: ["Problem", "pm-agent + rca_confirm"], change: ["Change", "change agents, approver, go/no-go, closure"] };
+  $("lanes").replaceChildren(...Object.entries(lanes).map(([p, [title, who]]) => el("div", { class: "panel lane" },
+    el("h2", {}, title, el("small", {}, who)),
+    ...s.stages.filter(x => x.practice === p).map(x => el("div", { class: `stage s-${x.state}` },
+      el("span", { class: "dot", "aria-hidden": "true" }), el("span", { class: "n" }, String(x.n).padStart(2, "0")),
+      el("span", {}, x.name, x.state === "held" ? " · held" : x.state === "running" ? " · running" : ""))))));
+
+  const ds = s.decisions.slice().reverse();
+  const fresh = s.decisions.length - seen;
+  seen = s.decisions.length;
+  $("decisions").replaceChildren(...(ds.length ? ds.map((d, i) => el("li", { class: i < fresh && last ? "new" : "" },
+    el("div", { class: "dn" }, d.node.replaceAll("_", " "), el("small", {}, d.rule === "—" ? "no rule" : `rule ${d.rule}`), el("small", {}, d.at ? d.at.slice(5, 16) : "")),
+    el("div", {}, el("span", { class: `res ${resClass(d.result)}` }, d.result), " ", d.reason, chips(d.criteria))))
+    : [el("li", { class: "empty" }, "No case decision yet. The first tick handles incidents, then detection opens the problem.")]));
+
+  const inc = s.incidents;
+  $("counters").replaceChildren(...[["raised", inc.raised], ["assigned", inc.assigned], ["resolved", inc.resolved], ["open", inc.open]]
+    .map(([k, v]) => el("div", { class: "counter" }, el("b", {}, String(v)), el("span", {}, k))));
+  $("incs").replaceChildren(...(inc.recent.length ? inc.recent.map(i => el("li", {}, link("incident", i.number),
+    el("span", {}, i.resolved ? "resolved" : i.assigned ? "assigned" : "proposed", i.reason ? ` · ${i.reason}` : "")))
+    : [el("li", { class: "empty" }, "No stream incident yet.")]));
+
+  $("counts").textContent = `${s.counts.writes} writes · ${s.counts.requests} requests · ${s.counts.refused} refused · ${s.counts.harmful} harmful`;
+  $("log").replaceChildren(...s.events.map(e => el("li", { class: e.kind === "refused" ? "refused" : e.kind === "alert" ? "alert-row" : e.kind === "policy" ? "policy" : "" },
+    el("span", {}, e.ts.slice(11, 19)), el("span", { class: "who" }, e.who), el("span", {}, e.text))));
+
+  if (mode === "replay" && s.end > s.start) $("scrub").value = Math.round((cursor - s.start) / (s.end - s.start) * 1000);
+  last = s;
+}
+
+async function poll() {
+  if (!run || busy) return;
+  busy = true;
+  try {
+    const at = mode === "replay" && last ? `&at=${cursor}` : "";
+    const r = await fetch(`/api/state?run=${run}${at}`);
+    const s = await r.json();
+    if (mode === "replay" && !last) { cursor = s.start; seen = 0; const r2 = await fetch(`/api/state?run=${run}&at=${cursor}`); render(await r2.json()); }
+    else render(s);
+  } catch (e) { $("status").textContent = "cannot reach itsm watch"; $("status").className = "pill bad"; }
+  busy = false;
+}
+
+function setMode(m) {
+  mode = m; last = null; seen = 0;
+  $("mode-live").setAttribute("aria-pressed", String(m === "live"));
+  $("mode-replay").setAttribute("aria-pressed", String(m === "replay"));
+  $("replay-ctl").hidden = m !== "replay";
+  playing = true; $("play").textContent = "Pause";
+  poll();
+}
+
+async function loadRuns() {
+  const r = await (await fetch("/api/runs")).json();
+  RUNS = r.runs; LINKS = r.links;
+  $("run").replaceChildren(...RUNS.map(x => el("option", { value: x.run_id },
+    `${x.run_id} · ${x.case || "starting"}${x.scenario ? " · " + x.scenario : ""} · ${x.terminal || "running"}`)));
+  const recent = RUNS.find(x => !x.terminal && Date.now() / 1000 - x.modified < 300);
+  run = (recent || RUNS[0] || {}).run_id;
+  if (run) $("run").value = run;
+  setMode(recent ? "live" : "replay");
+}
+
+$("run").addEventListener("change", e => { run = e.target.value; setMode(mode); });
+$("mode-live").addEventListener("click", () => setMode("live"));
+$("mode-replay").addEventListener("click", () => setMode("replay"));
+$("play").addEventListener("click", () => { if (last && cursor >= last.end) { cursor = last.start; seen = 0; } playing = !playing; $("play").textContent = playing ? "Pause" : "Play"; });
+document.querySelectorAll(".speed").forEach(b => b.addEventListener("click", () => {
+  speed = +b.dataset.speed; document.querySelectorAll(".speed").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+}));
+$("scrub").addEventListener("input", e => { if (last) { cursor = last.start + (last.end - last.start) * e.target.value / 1000; poll(); } });
+
+setInterval(() => {
+  if (mode === "replay" && last && playing) {
+    cursor = Math.min(cursor + speed * 0.5, last.end);
+    if (cursor >= last.end) { playing = false; $("play").textContent = "Play"; }
+  }
+  poll();
+}, 500);
+setInterval(() => { if (mode === "live") fetch("/api/runs").then(r => r.json()).then(r => { RUNS = r.runs; }); }, 10000);
+loadRuns();
+</script>
+</body>
+</html>

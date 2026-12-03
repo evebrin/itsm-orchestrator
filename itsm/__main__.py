@@ -16,6 +16,7 @@
                                                            # kill-switch, no-backout-trigger: itsm.scenarios)
     python -m itsm sod-check --run-id 20261120-0256        # who created the run's changes (read-only)
     python -m itsm kill on|off|status                      # the kill switch (var/KILL): no approvals, incidents go on
+    python -m itsm watch [--port 8765]                     # live view of a run (and replay), on this machine only
 """
 from __future__ import annotations
 
@@ -196,6 +197,13 @@ def cmd_kill(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_watch(a: argparse.Namespace) -> int:
+    from itsm.ui import server
+
+    server.serve(a.port)
+    return 0
+
+
 def _admin():
     from itsm.platform import settings
     from itsm.platform.audit import Audit
@@ -237,9 +245,11 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--run-id", required=True)
     k = sub.add_parser("kill", help="the kill switch: no approvals while on; incidents continue")
     k.add_argument("state", choices=["on", "off", "status"])
+    w = sub.add_parser("watch", help="live view of a run in the browser (reads var/, writes nothing)")
+    w.add_argument("--port", type=int, default=8765)
     a = ap.parse_args(argv)
     return {"probe": cmd_probe, "replay-r1": cmd_replay, "seed": cmd_seed, "teardown": cmd_teardown,
-            "run": cmd_run, "sod-check": cmd_sod_check, "kill": cmd_kill}[a.cmd](a)
+            "run": cmd_run, "sod-check": cmd_sod_check, "kill": cmd_kill, "watch": cmd_watch}[a.cmd](a)
 
 
 if __name__ == "__main__":
