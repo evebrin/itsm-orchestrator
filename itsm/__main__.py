@@ -17,6 +17,7 @@
     python -m itsm sod-check --run-id 20261120-0256        # who created the run's changes (read-only)
     python -m itsm kill on|off|status                      # the kill switch (var/KILL): no approvals, incidents go on
     python -m itsm watch [--port 8765]                     # live view of a run (and replay), on this machine only
+    python -m itsm run --run-id <id> --all --live         # E2E-7: every case detection finds, on one clock
     python -m itsm run ... --live --operator-wait 120      # at the window's end, wait 2 minutes for a rollback request
     python -m itsm operator resubmit --run-id <id> --case planted-a --by NAME < plan.txt   # human requests
     python -m itsm operator rollback --run-id <id> --case planted-a --by NAME --reason TEXT
@@ -141,6 +142,14 @@ def cmd_run(a: argparse.Namespace) -> int:
     if a.dry_run == a.live:
         print("choose one of --dry-run or --live")
         return 2
+    if bool(a.case) == bool(a.all):
+        print("choose one of --case or --all")
+        return 2
+    if a.all:
+        if not a.live or a.resume or a.scenario:
+            print("--all runs live only, without --resume or --scenario")
+            return 2
+        return _run_all(a)
     if (a.resume or a.scenario) and not a.live:
         print("--resume and --scenario need --live")
         return 2
@@ -172,6 +181,24 @@ def cmd_run(a: argparse.Namespace) -> int:
     out = dry_run(a.run_id, a.case)
     print_report(out)
     return 0 if not out.get("error") and out["writes_sent"] == 0 else 1
+
+
+def _run_all(a: argparse.Namespace) -> int:
+    from itsm import fullrun
+
+    out = fullrun.run(a.run_id)
+    print(f"live {a.run_id}: {len(out['cases'])} cases on one clock, clock {out['clock']}")
+    for c in out["cases"]:
+        last = (c["decisions"] or [{}])[-1]
+        print(f"  {c['case_id'][-3:]} {c['ci'][:24]:24} {str(c['terminal']):22} problem {c['problem']}, change {c['change']}, "
+              f"approvals {c['approvals']}; last: {last.get('node')} {last.get('rule')} {last.get('result')}")
+    print(f"incident stages: {out['incident_ticks']}; writes sent: {out['writes']}; out-of-duty refusals: {len(out['refused'])}")
+    print("evaluation against the answer key (read only now):")
+    for r in out["evaluation"]:
+        print(f"  {'PASS' if r['ok'] else 'FAIL'}  {r['what']:40} expected {r['expected']}; got {r['got']}")
+    ok = all(r["ok"] for r in out["evaluation"])
+    print(f"RESULT: {'E2E-7 PASS' if ok else 'E2E-7 FAIL'}")
+    return 0 if ok else 1
 
 
 def cmd_sod_check(a: argparse.Namespace) -> int:
@@ -257,7 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--state-api", action="store_true", help="also remove pm-agent's state API (shared by every run)")
     r2 = sub.add_parser("run", help="drive one case through the case graph")
     r2.add_argument("--run-id", required=True)
-    r2.add_argument("--case", required=True, choices=["planted-a", "planted-b", "planted-c", "planted-d", "decoy"])  # CASE_NUMBERS
+    r2.add_argument("--case", choices=["planted-a", "planted-b", "planted-c", "planted-d", "decoy"])  # CASE_NUMBERS
+    r2.add_argument("--all", action="store_true", help="with --live: E2E-7, every case detection finds, on one clock")
     r2.add_argument("--dry-run", action="store_true", help="read the instance, plan every write, send none")
     r2.add_argument("--live", action="store_true", help="phase 4: send the writes (one case, the shared PDI)")
     r2.add_argument("--resume", action="store_true", help="with --live: continue a case held at the approval step")
