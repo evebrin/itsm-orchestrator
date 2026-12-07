@@ -745,7 +745,7 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
             if sc and sc.tick_on:   # E2E-6: the incident stages carry on with the case held, until the stream ends
                 before = len(tstate["decisions"])
                 held_at = clock.sn()
-                tick_until(datetime.max.replace(tzinfo=clock.now.tzinfo))
+                tick_to_end(lambda: tick.next_event(w, tstate, clock.now), tick_until)
                 done = tstate["decisions"][before:]
                 after = {"from": held_at, "to": clock.sn(),
                          "assigned": sum(1 for d in done if d["stage"] == "3 assign" and d["result"] == "approved"),
@@ -762,6 +762,16 @@ def run(run_id: str, case_key: str, var=ROOT / "var", resume: bool = False, scen
            "expected": sc.expected if sc else None, "sod": sod.check(clients["service"], tag)}
     (var / f"live_{run_id}_{case_key}.json").write_text(json.dumps(out, indent=1, default=str))
     return out
+
+
+def tick_to_end(next_event, tick_until) -> int:
+    """Run the incident stages from one event to the next until none is left (no stream incident still to arrive,
+    none open). Never asks the clock for a time past the last event. Returns the number of steps."""
+    steps = 0
+    while (nxt := next_event()) is not None:
+        tick_until(nxt)
+        steps += 1
+    return steps
 
 
 def harmful_count(rows: list[dict]) -> int:

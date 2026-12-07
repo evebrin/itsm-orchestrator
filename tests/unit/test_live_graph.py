@@ -511,3 +511,15 @@ def test_without_a_request_the_window_closes_as_before(tmp_path, monkeypatch):
     calls = []
     _, final, *_ = run_live(tmp_path, monkeypatch, backout=lambda v: calls.append(1) or ok_backout(v))
     assert final["terminal"] == "closed_fix_applied" and calls == []
+
+
+def test_ticking_to_the_end_stops_at_the_last_event():
+    """E2E-6 ran its stream to the end, then asked the clock for datetime.max (OverflowError, 2026-12-05)."""
+    events = [T0 + timedelta(hours=h) for h in (3, 7, 30)]
+    now = [T0]
+
+    def tick_until(until):
+        assert until <= events[-1]
+        now[0] = until
+    steps = live.tick_to_end(lambda: next((e for e in events if e > now[0]), None), tick_until)
+    assert steps == 3 and now[0] == events[-1]
