@@ -4,6 +4,7 @@ Integration layer that joins three ITSM agent repositories (Incident, Problem, C
 agent-driven Incident → Problem → Change workflow on a ServiceNow PDI. ITSCM 451Z, UW–Whitewater.
 
 Status: phase 1a (setup, probe tool, rule R1). Design: [docs/architecture/END_TO_END_ITSM.md](docs/architecture/END_TO_END_ITSM.md).
+Runs, cases and the live view: [docs/DEMO.md](docs/DEMO.md).
 
 ## Setup
 
